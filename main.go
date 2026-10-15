@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -149,6 +150,17 @@ func (e *Editor) submitInput() {
 		e.mode = "editor"
 		e.app.SetFocus(e.editorBox)
 		e.msg("new file: " + newPath)
+	case "goto":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 || n > len(e.buffer) {
+			e.msg("invalid line number")
+			break
+		}
+		e.selection = Selection{}
+		e.cursor.Y = n - 1
+		e.cursor.X = 0
+		e.cursorInBounds()
+		e.centerOnCursor()
 	case "confirm":
 		if val == "y" || val == "Y" {
 			if err := os.RemoveAll(e.pendingDelPath); err != nil {
@@ -1095,6 +1107,9 @@ func (e *Editor) makeWidgets() {
 		"    Shift+Arrow            Extend selection",
 		"    Ctrl+Left / Right      Word jump",
 		"    Home / End             Line start / end",
+		"    Ctrl+Home              Jump to start of file",
+		"    Ctrl+End               Jump to end of file",
+		"    Ctrl+G                 Go to line",
 		"    PgUp / PgDn            Scroll page",
 		"    Enter                  Newline",
 		"    Backspace              Delete backward",

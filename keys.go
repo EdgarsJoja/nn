@@ -38,6 +38,24 @@ func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 		return nil
 	}
 
+	if key == tcell.KeyEnd && hasCtrl {
+		e.selection = Selection{}
+		e.cursor.Y = len(e.buffer) - 1
+		e.cursor.X = e.lineLen(e.cursor.Y)
+		e.cursorInBounds()
+		e.scrollCursor()
+		return nil
+	}
+
+	if key == tcell.KeyHome && hasCtrl {
+		e.selection = Selection{}
+		e.cursor.Y = 0
+		e.cursor.X = 0
+		e.cursorInBounds()
+		e.scrollCursor()
+		return nil
+	}
+
 	if key == tcell.KeyCtrlK || (key == tcell.KeyCtrlF && hasShift) {
 		if !e.showTextSearch {
 			e.cmdTextSearch()
@@ -238,6 +256,9 @@ func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 		e.cursor.Y += height - 1
 		e.cursorInBounds()
 		e.selection = Selection{}
+	case tcell.KeyCtrlG:
+		e.showInput("goto", "go to line: ")
+		return nil
 	case tcell.KeyEnter:
 		e.insertText("\n")
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
