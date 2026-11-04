@@ -6,6 +6,8 @@ file sidebar, git integration, and multi-theme support.
 
 Built with [tview](https://github.com/rivo/tview) and [tcell](https://github.com/gdamore/tcell).
 
+![Screenshot 1](/screenshots/screenshot-1.png)
+
 ## Build
 
 ```sh
