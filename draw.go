@@ -3,1205 +3,654 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/uniseg"
 )
 
-func (e *Editor) drawSidebar(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
-	for dy := 0; dy < height; dy++ {
-		for dx := 0; dx < width; dx++ {
-			screen.SetContent(x+dx, y+dy, ' ', nil, tcell.StyleDefault.Background(colMantle))
-		}
+const (
+	tabSize      = 4
+	textCardRows = 5 // rows per text search result card
+)
+
+// ---------------------------------------------------------------------------
+// Drawing helpers
+
+// runeWidth returns the number of screen cells r occupies (tabs excluded).
+func runeWidth(r rune) int {
+	if r < 0x1100 {
+		return 1
 	}
-
-	header := " Files "
-	for dx, ch := range header {
-		if dx < width {
-			screen.SetContent(x+dx, y, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colBlue))
-		}
+	if w := uniseg.StringWidth(string(r)); w > 1 {
+		return w
 	}
-
-	rows := height - 1
-	for i := 0; i < rows && i+e.sidebarOff < len(e.sidebarFiles); i++ {
-		idx := i + e.sidebarOff
-		name := e.sidebarFiles[idx]
-		rowY := y + i + 1
-		disp := " " + name
-		if len(disp) > width {
-			disp = disp[:width]
-		}
-		disp += strings.Repeat(" ", width-len(disp))
-
-		gitFg, hasGit := e.sidebarGitColor(name)
-		isDir := len(name) > 0 && name[len(name)-1] == '/'
-		if e.mode == "sidebar" && idx == e.sidebarIdx {
-			fg := colText
-			if hasGit {
-				fg = gitFg
-			} else if isDir {
-				fg = colBlue
-			}
-			for dx, ch := range disp {
-				screen.SetContent(x+dx, rowY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(fg))
-			}
-		} else {
-			fg := colSubtext0
-			if hasGit {
-				fg = gitFg
-			} else if isDir {
-				fg = colBlue
-			}
-			for dx, ch := range disp {
-				screen.SetContent(x+dx, rowY, ch, nil, tcell.StyleDefault.Background(colMantle).Foreground(fg))
-			}
-		}
-	}
-
-	return x, y, width, height
+	return 1
 }
 
-func (e *Editor) drawEditor(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
-	if e.gitDirty {
-		e.gitDirty = false
-		e.updateGitLineStat()
+func textWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += runeWidth(r)
 	}
-
-	e.tokenizeBuffer()
-
-	sw := 0
-	editX := x
-	if e.showSidebar {
-		sw = e.sidebarWidth
-		editX = sw + 1
-	}
-	editW := width - (editX - x)
-
-	tabH := 1
-	for dx := 0; dx < width; dx++ {
-		screen.SetContent(x+dx, y, ' ', nil, tcell.StyleDefault.Background(colSurface0))
-	}
-	tabsX := x
-	for i := e.tabOffset; i < len(e.openFiles); i++ {
-		t := e.openFiles[i]
-		label := filepath.Base(t.filename)
-		if t.filename == "" {
-			label = "untitled"
-		}
-		if t.modified {
-			label += " •"
-		}
-		seg := " " + label + " "
-		segRunes := []rune(seg)
-		if tabsX+len(segRunes) > x+width {
-			break
-		}
-		bg := colSurface0
-		fg := colSubtext0
-		if i == e.activeTab {
-			bg = colBlue
-			fg = colBase
-		}
-		for d, r := range segRunes {
-			screen.SetContent(tabsX+d, y, r, nil, tcell.StyleDefault.Background(bg).Foreground(fg))
-		}
-		tabsX += len(segRunes)
-		if tabsX < x+width {
-			screen.SetContent(tabsX, y, ' ', nil, tcell.StyleDefault.Background(bg))
-			tabsX++
-		}
-	}
-
-	contentY := y + tabH
-	contentH := height - tabH
-
-	lnW := e.maxLineNumW()
-	gutterW := lnW + 3
-
-	searchQlen := len([]rune(e.searchQuery))
-	type matchRange struct{ start, end int; active bool }
-	searchByLine := make(map[int][]matchRange)
-	for mi, m := range e.searchMatches {
-		searchByLine[m.Y] = append(searchByLine[m.Y], matchRange{
-			start:  m.X,
-			end:    m.X + searchQlen,
-			active: mi == e.searchIdx,
-		})
-	}
-
-	for dy := 0; dy < contentH; dy++ {
-		by := dy + e.offset.Y
-		screenY := contentY + dy
-
-		if by >= len(e.buffer) {
-			break
-		}
-
-		for gx := 0; gx < gutterW && gx < editW; gx++ {
-			screen.SetContent(editX+gx, screenY, ' ', nil, tcell.StyleDefault.Background(colBase).Foreground(colOverlay0))
-		}
-		if by < len(e.openFiles[e.activeTab].gitLineStat) {
-			switch e.openFiles[e.activeTab].gitLineStat[by] {
-			case '~':
-				screen.SetContent(editX, screenY, '▎', nil, tcell.StyleDefault.Background(colBase).Foreground(colNumber))
-			case '+':
-				screen.SetContent(editX, screenY, '▎', nil, tcell.StyleDefault.Background(colBase).Foreground(colGreen))
-			}
-		}
-		lnStr := fmt.Sprintf("%*d ", lnW, by+1)
-		for gi, ch := range lnStr {
-			if gi+1 >= gutterW {
-				break
-			}
-			screen.SetContent(editX+gi+1, screenY, ch, nil, tcell.StyleDefault.Background(colBase).Foreground(colOverlay0))
-		}
-
-		line := []rune(e.buffer[by])
-		textStart := editX + gutterW
-		bufX := e.offset.X
-		for dispX := 0; dispX < editW-gutterW && bufX < len(line); {
-			ch := line[bufX]
-			fg := e.tokenColorAt(by, bufX)
-			st := tcell.StyleDefault.Background(colBase).Foreground(fg)
-			if e.selection.Active && e.inSelection(Point{X: bufX, Y: by}) {
-				st = tcell.StyleDefault.Background(colSurface1).Foreground(fg)
-			}
-			if searchQlen > 0 {
-				if infos, ok := searchByLine[by]; ok {
-					for _, info := range infos {
-						if bufX >= info.start && bufX < info.end {
-							if info.active {
-								st = st.Background(colKeyword).Foreground(colBase)
-							} else {
-								st = st.Background(colSurface2).Foreground(fg)
-							}
-							break
-						}
-					}
-				}
-			}
-			if ch == '\t' {
-				tabW := 4 - (dispX % 4)
-				end := dispX + tabW
-				if end > editW-gutterW {
-					end = editW - gutterW
-				}
-				for dispX < end {
-					screen.SetContent(textStart+dispX, screenY, ' ', nil, st)
-					dispX++
-				}
-				bufX++
-			} else {
-				screen.SetContent(textStart+dispX, screenY, ch, nil, st)
-				dispX++
-				bufX++
-			}
-		}
-		if e.selection.Active && e.inSelection(Point{X: len(line), Y: by}) {
-			fillStart := textStart + bufToDisp(line, len(line)) - bufToDisp(line, e.offset.X)
-			if fillStart < textStart {
-				fillStart = textStart
-			}
-			if fillStart > textStart+editW-gutterW {
-				fillStart = textStart + editW - gutterW
-			}
-			for fx := fillStart; fx < textStart+editW-gutterW; fx++ {
-				screen.SetContent(fx, screenY, ' ', nil, tcell.StyleDefault.Background(colSurface1))
-			}
-		}
-	}
-
-	if e.mode == "editor" && e.cursor.Y >= 0 && e.cursor.Y < len(e.buffer) {
-		line := []rune(e.buffer[e.cursor.Y])
-		cx := editX + gutterW + bufToDisp(line, e.cursor.X) - bufToDisp(line, e.offset.X)
-		cy := contentY + e.cursor.Y - e.offset.Y
-		if cx >= editX && cx < editX+editW && cy >= y && cy < y+height {
-			screen.ShowCursor(cx, cy)
-		}
-	} else {
-		screen.HideCursor()
-	}
-
-	if e.showHelp {
-		e.drawHelp(screen)
-		screen.HideCursor()
-		return x, y, width, height
-	}
-
-	if e.showFuzzy {
-		screen.HideCursor()
-		e.drawFuzzyFinder(screen)
-	}
-
-	if e.showTextSearch {
-		screen.HideCursor()
-		e.drawTextSearch(screen)
-	}
-
-	if e.showThemePicker {
-		screen.HideCursor()
-		e.drawThemePicker(screen)
-	}
-
-	if e.showDiff {
-		screen.HideCursor()
-		e.drawDiffView(screen)
-	}
-
-	return x, y, width, height
+	return w
 }
 
-func (e *Editor) drawHelp(screen tcell.Screen) {
-	w, h := screen.Size()
-
-	margin := 4
-	boxW := w - margin*2
-	boxH := h - margin*2
-	if boxW > 64 {
-		boxW = 64
+// displayRune maps control characters to a visible placeholder.
+func displayRune(r rune) rune {
+	if r < ' ' || r == 0x7f {
+		return '·'
 	}
-	if boxH < 10 {
-		boxH = 10
+	return r
+}
+
+// drawText draws s at (x, y), clipped before column maxX, and returns the
+// column after the last drawn rune.
+func drawText(screen tcell.Screen, x, y, maxX int, s string, style tcell.Style) int {
+	for _, r := range s {
+		w := runeWidth(r)
+		if x+w > maxX {
+			break
+		}
+		screen.SetContent(x, y, displayRune(r), nil, style)
+		x += w
 	}
-	boxX := (w - boxW) / 2
-	boxY := (h - boxH) / 2
+	return x
+}
 
-	topLeft, topRight, botLeft, botRight := '╭', '╮', '╰', '╯'
-	hoz, vert := '─', '│'
+func fillRow(screen tcell.Screen, x, y, maxX int, style tcell.Style) {
+	for ; x < maxX; x++ {
+		screen.SetContent(x, y, ' ', nil, style)
+	}
+}
 
-	boxBg := colSurface0
-
-	for dy := 0; dy < boxH; dy++ {
-		for dx := 0; dx < boxW; dx++ {
-			sx := boxX + dx
-			sy := boxY + dy
-			if sx < 0 || sx >= w || sy < 0 || sy >= h {
+// drawBox draws a rounded box with a filled interior, clipped to the screen.
+func drawBox(screen tcell.Screen, x, y, w, h int, bg tcell.Color) {
+	sw, sh := screen.Size()
+	border := tcell.StyleDefault.Background(bg).Foreground(colOverlay0)
+	inner := tcell.StyleDefault.Background(bg).Foreground(colText)
+	for dy := 0; dy < h; dy++ {
+		for dx := 0; dx < w; dx++ {
+			sx, sy := x+dx, y+dy
+			if sx < 0 || sx >= sw || sy < 0 || sy >= sh {
 				continue
 			}
-			var ch rune
+			ch, st := ' ', border
 			switch {
 			case dy == 0 && dx == 0:
-				ch = topLeft
-			case dy == 0 && dx == boxW-1:
-				ch = topRight
-			case dy == boxH-1 && dx == 0:
-				ch = botLeft
-			case dy == boxH-1 && dx == boxW-1:
-				ch = botRight
-			case dy == 0 || dy == boxH-1:
-				ch = hoz
-			case dx == 0 || dx == boxW-1:
-				ch = vert
+				ch = '╭'
+			case dy == 0 && dx == w-1:
+				ch = '╮'
+			case dy == h-1 && dx == 0:
+				ch = '╰'
+			case dy == h-1 && dx == w-1:
+				ch = '╯'
+			case dy == 0 || dy == h-1:
+				ch = '─'
+			case dx == 0 || dx == w-1:
+				ch = '│'
+			default:
+				st = inner
 			}
-			fg := colOverlay0
-			if ch == 0 {
-				fg = colText
-			}
-			st := tcell.StyleDefault.Background(boxBg).Foreground(fg)
 			screen.SetContent(sx, sy, ch, nil, st)
 		}
 	}
+}
 
-	maxLines := boxH - 2
-	if maxLines <= 0 {
+// drawScrollThumb draws a scrollbar thumb on column x for a list showing
+// visible of total items starting at off, within rows starting at y.
+func drawScrollThumb(screen tcell.Screen, x, y, rows, off, visible, total int, bg tcell.Color) {
+	if total <= visible || rows <= 0 {
 		return
 	}
-	scrollable := len(e.helpLines) > maxLines
-	maxOff := len(e.helpLines) - maxLines
-	if e.helpOffset > maxOff {
-		e.helpOffset = maxOff
-	}
-	if e.helpOffset < 0 {
-		e.helpOffset = 0
-	}
-
-	for i := 0; i < maxLines && i+e.helpOffset < len(e.helpLines); i++ {
-		line := e.helpLines[i+e.helpOffset]
-		sy := boxY + 1 + i
-		for cx, ch := range line {
-			sx := boxX + 1 + cx
-			if sx >= boxX+boxW-1 {
-				break
-			}
-			trim := strings.TrimSpace(line)
-			fg := colText
-			switch {
-			case trim == "KEYBOARD SHORTCUTS":
-				fg = colBlue
-			case strings.HasPrefix(line, "  ─"):
-				fg = colOverlay0
-			case strings.Contains(line, "scroll"):
-				fg = colSubtext0
-			case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") && trim != "":
-				fg = colGreen
-			}
-			st := tcell.StyleDefault.Background(colSurface0).Foreground(fg)
-			screen.SetContent(sx, sy, ch, nil, st)
-		}
-	}
-
-	if scrollable {
-		scroll := fmt.Sprintf(" %d/%d ", e.helpOffset+1, maxOff+1)
-		sx := boxX + boxW - 2 - len(scroll)
-		sy := boxY + boxH - 1
-		for cx, ch := range scroll {
-			st := tcell.StyleDefault.Background(boxBg).Foreground(colSubtext0)
-			screen.SetContent(sx+cx, sy, ch, nil, st)
-		}
-	}
+	pos := min(off*rows/max(1, total-visible), rows-1)
+	screen.SetContent(x, y+pos, '▓', nil, tcell.StyleDefault.Background(bg).Foreground(colOverlay0))
 }
 
-func (e *Editor) drawStatusBar(screen tcell.Screen) {
-	w, h := screen.Size()
-	statusY := h - 1
-
-	for cx := 0; cx < w; cx++ {
-		screen.SetContent(cx, statusY, ' ', nil, tcell.StyleDefault.Background(colSurface1))
-	}
-
-	modeTag := " EDITOR "
-	modeBg := colSurface1
-	modeFg := colText
-	if e.mode == "sidebar" {
-		modeTag = " SIDEBAR "
-		modeBg = colBlue
-		modeFg = colBase
-	}
-	for cx, ch := range modeTag {
-		screen.SetContent(cx, statusY, ch, nil, tcell.StyleDefault.Background(modeBg).Foreground(modeFg))
-	}
-
-	shortcuts := ""
-
-	branchTag := ""
-	if e.git != nil && e.git.branch != "" {
-		branchTag = " @" + e.git.branch + " "
-	}
-	right := branchTag + fmt.Sprintf("%d/%d  %d:%d ", e.cursor.Y+1, max(1, len(e.buffer)), e.cursor.Y+1, e.cursor.X+1)
-
-	modeEnd := len(modeTag)
-	nameX := modeEnd + 1
-
-	pathPart := ""
-	filePart := "[No Name]"
-	if e.filename != "" {
-		dir := filepath.Dir(e.filename)
-		if dir != "." {
-			pathPart = dir + "/"
-		}
-		filePart = filepath.Base(e.filename)
-	}
-	const maxPathLen = 25
-	if len(pathPart) > maxPathLen {
-		parts := strings.Split(strings.TrimRight(pathPart, "/"), "/")
-		keep := parts[len(parts)-1] + "/"
-		for i := len(parts) - 2; i >= 0; i-- {
-			candidate := parts[i] + "/" + keep
-			if len(".../")+len(candidate) > maxPathLen {
-				break
-			}
-			keep = candidate
-		}
-		pathPart = ".../" + keep
-	}
-	fileFull := filePart
-	if e.modified {
-		fileFull += " •"
-	}
-
-	rightW := len(right)
-	availW := w - nameX - rightW
-
-	shortcutsX := nameX
-	if availW > 2 {
-		maxW := availW - 2
-
-		if pathPart == "" {
-			show := fileFull
-			if len(show) > maxW {
-				show = show[:maxW]
-			}
-			for cx, ch := range show {
-				screen.SetContent(nameX+cx, statusY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(colText))
-			}
-			shortcutsX = nameX + len(show)
-		} else {
-			fullStr := pathPart + fileFull
-			if len(fullStr) <= maxW {
-				for cx, ch := range pathPart {
-					screen.SetContent(nameX+cx, statusY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(colSubtext0))
-				}
-				pLen := len(pathPart)
-				for cx, ch := range fileFull {
-					screen.SetContent(nameX+pLen+cx, statusY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(colText))
-				}
-				shortcutsX = nameX + len(fullStr)
-			} else {
-				dots := "..."
-				room := maxW - len(dots) - len(fileFull)
-				truncated := pathPart
-				if room > 0 && room < len(pathPart) {
-					truncated = pathPart[len(pathPart)-room:]
-					if idx := strings.Index(truncated, "/"); idx >= 0 {
-						truncated = truncated[idx:]
-					}
-				}
-				showStr := dots + truncated + fileFull
-				if len(showStr) > maxW {
-					showStr = showStr[:maxW]
-				}
-				mParts := len(dots + truncated)
-				for cx, ch := range showStr {
-					fg := colText
-					if cx < mParts {
-						fg = colSubtext0
-					}
-					screen.SetContent(nameX+cx, statusY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(fg))
-				}
-				shortcutsX = nameX + len(showStr)
-			}
-		}
-	}
-
-	maxShortcutW := (w - rightW) - shortcutsX - len(" F1 help ")
-	for cx, ch := range shortcuts {
-		if cx >= maxShortcutW {
-			break
-		}
-		sx := shortcutsX + cx
-		st := tcell.StyleDefault.Background(colSurface1).Foreground(colSubtext0)
-		if ch == '│' {
-			st = tcell.StyleDefault.Background(colSurface1).Foreground(colOverlay0)
-		}
-		screen.SetContent(sx, statusY, ch, nil, st)
-	}
-
-	if e.msgTimer > 0 && e.message != "" {
-		msg := " " + e.message + " "
-		msgStart := shortcutsX + 1
-		msgEnd := (w - rightW) - len(" F1 help ")
-		if msgStart < msgEnd {
-			for cx, ch := range msg {
-				sx := msgStart + cx
-				if sx >= msgEnd {
-					break
-				}
-				screen.SetContent(sx, statusY, ch, nil, tcell.StyleDefault.Background(colGreen).Foreground(colBase))
-			}
-		}
-		e.msgTimer--
-	}
-
-	helpHint := " F1 help "
-	helpX := (w - rightW) - len(helpHint)
-	for cx, ch := range helpHint {
-		sx := helpX + cx
-		st := tcell.StyleDefault.Background(colSurface1).Foreground(colGreen)
-		if ch == ' ' {
-			st = tcell.StyleDefault.Background(colSurface1).Foreground(colSurface1)
-		}
-		screen.SetContent(sx, statusY, ch, nil, st)
-	}
-
-	for cx, ch := range right {
-		sx := (w - rightW) + cx
-		if sx >= w {
-			break
-		}
-		screen.SetContent(sx, statusY, ch, nil, tcell.StyleDefault.Background(colSurface1).Foreground(colSubtext0))
-	}
-}
-
-func (e *Editor) scrollCursor() {
-	_, _, width, height := e.editorBox.GetRect()
-	ew := width
-	if e.showSidebar {
-		ew--
-	}
-	lnW := e.maxLineNumW() + 3
-	ew -= lnW
-	if ew < 1 {
-		ew = 1
-	}
-
-	if e.cursor.Y < e.offset.Y {
-		e.offset.Y = e.cursor.Y
-	}
-	ch := height - 1
-	if e.cursor.Y >= e.offset.Y+ch {
-		e.offset.Y = e.cursor.Y - ch + 1
-	}
-	if e.cursor.X < e.offset.X {
-		e.offset.X = e.cursor.X
-	}
-	line := []rune(e.buffer[e.cursor.Y])
-	cursorDisp := bufToDisp(line, e.cursor.X)
-	offsetDisp := bufToDisp(line, e.offset.X)
-	if cursorDisp < offsetDisp {
-		e.offset.X = dispToBuf(line, cursorDisp)
-	}
-	if cursorDisp >= offsetDisp+ew {
-		wantDisp := cursorDisp - ew + 1
-		e.offset.X = dispToBuf(line, wantDisp)
-	}
-}
-
+// bufToDisp converts a rune index in line to a display column.
 func bufToDisp(line []rune, bufX int) int {
 	col := 0
 	for i := 0; i < bufX && i < len(line); i++ {
 		if line[i] == '\t' {
-			col += 4 - (col % 4)
+			col += tabSize - col%tabSize
 		} else {
-			col++
+			col += runeWidth(line[i])
 		}
 	}
 	return col
 }
 
+// dispToBuf converts a display column to the index of the rune covering it.
 func dispToBuf(line []rune, dispX int) int {
 	col := 0
-	for i := 0; i < len(line); i++ {
-		if line[i] == '\t' {
-			next := col + 4 - (col % 4)
-			if next > dispX {
-				return i
-			}
-			col = next
+	for i, r := range line {
+		next := col + 1
+		if r == '\t' {
+			next = col + tabSize - col%tabSize
 		} else {
-			if col >= dispX {
-				return i
-			}
-			col++
+			next = col + runeWidth(r)
 		}
+		if next > dispX {
+			return i
+		}
+		col = next
 	}
 	return len(line)
 }
 
-func (e *Editor) drawFuzzyFinder(screen tcell.Screen) {
-	w, h := screen.Size()
+// ---------------------------------------------------------------------------
+// Sidebar
 
-	maxResults := 12
-	count := len(e.fuzzyResults)
-	if count > maxResults {
-		count = maxResults
+func (e *Editor) drawSidebar(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
+	base := tcell.StyleDefault.Background(colMantle)
+	for dy := 0; dy < height; dy++ {
+		fillRow(screen, x, y+dy, x+width, base)
 	}
-	boxW := w - 4
-	if boxW < 20 {
-		boxW = 20
+	header := " Files "
+	if e.sidebarFilter != "" {
+		header = " Files (filtered) "
 	}
-	boxH := count + 3
-	if boxH < 4 {
-		boxH = 4
-	}
-	boxX := (w - boxW) / 2
-	boxY := h - boxH - 2
+	drawText(screen, x, y, x+width, header, tcell.StyleDefault.Background(colSurface0).Foreground(colBlue))
 
-	if boxY < 0 {
-		boxY = 0
+	activeRel, activeDirty := e.activeGitState()
+	for i := 0; i < height-1 && i+e.sidebarOff < len(e.sidebarFiles); i++ {
+		idx := i + e.sidebarOff
+		name := e.sidebarFiles[idx]
+		rowY := y + i + 1
+		selected := e.mode == modeSidebar && idx == e.sidebarIdx
+
+		fg, bg := colSubtext0, colMantle
+		if selected {
+			fg, bg = colText, colSurface1
+		}
+		if c, ok := e.sidebarGitColor(name, activeRel, activeDirty); ok {
+			fg = c
+		} else if strings.HasSuffix(name, "/") {
+			fg = colBlue
+		}
+		st := tcell.StyleDefault.Background(bg).Foreground(fg)
+		end := drawText(screen, x, rowY, x+width, " "+name, st)
+		fillRow(screen, end, rowY, x+width, st)
+	}
+	return x, y, width, height
+}
+
+// ---------------------------------------------------------------------------
+// Editor
+
+func (e *Editor) drawEditor(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
+	tab := e.activeFile()
+	if e.gitDirty {
+		e.gitDirty = false
+		e.updateGitLineStat()
+	}
+	if tab.syntaxTokens == nil {
+		e.tokenizeBuffer()
 	}
 
-	for dy := 0; dy < boxH; dy++ {
-		for dx := 0; dx < boxW; dx++ {
-			sx := boxX + dx
-			sy := boxY + dy
-			if sx < 0 || sx >= w || sy < 0 || sy >= h {
-				continue
+	e.drawTabBar(screen, x, y, width)
+
+	editX := x
+	if e.showSidebar {
+		editX = x + 1
+	}
+	textX, contentY := e.textOrigin()
+	textW, contentH := e.textArea()
+	maxX := textX + textW
+	lnW := e.maxLineNumW()
+	base := tcell.StyleDefault.Background(colBase)
+	gutterSt := base.Foreground(colOverlay0)
+
+	// Search matches on visible lines.
+	type matchRange struct {
+		start, end int
+		active     bool
+	}
+	searchLen := len([]rune(e.searchQuery))
+	searchByLine := map[int][]matchRange{}
+	for mi, m := range e.searchMatches {
+		if m.Y >= e.offset.Y && m.Y < e.offset.Y+contentH {
+			searchByLine[m.Y] = append(searchByLine[m.Y], matchRange{m.X, m.X + searchLen, mi == e.searchIdx})
+		}
+	}
+
+	for dy := 0; dy < contentH; dy++ {
+		by := dy + e.offset.Y
+		sy := contentY + dy
+		if by >= len(e.buffer) {
+			break
+		}
+
+		// Gutter: git marker + line number.
+		fillRow(screen, editX, sy, textX, gutterSt)
+		if by < len(tab.gitLineStat) {
+			switch tab.gitLineStat[by] {
+			case '~':
+				screen.SetContent(editX, sy, '▎', nil, base.Foreground(colNumber))
+			case '+':
+				screen.SetContent(editX, sy, '▎', nil, base.Foreground(colGreen))
 			}
-			ch := ' '
-			fg := colText
-			bg := colSurface0
-			switch {
-			case dy == 0 && dx == 0:
-				ch = '╭'
-				fg = colOverlay0
-			case dy == 0 && dx == boxW-1:
-				ch = '╮'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == 0:
-				ch = '╰'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == boxW-1:
-				ch = '╯'
-				fg = colOverlay0
-			case dy == 0 || dy == boxH-1:
-				ch = '─'
-				fg = colOverlay0
-			case dx == 0 || dx == boxW-1:
-				ch = '│'
-				fg = colOverlay0
+		}
+		drawText(screen, editX+1, sy, textX, fmt.Sprintf("%*d", lnW, by+1), gutterSt)
+
+		// Text.
+		line := []rune(e.buffer[by])
+		offCol := bufToDisp(line, e.offset.X)
+		col := offCol
+		matches := searchByLine[by]
+		for bx := e.offset.X; bx < len(line); bx++ {
+			ch := line[bx]
+			w := runeWidth(ch)
+			if ch == '\t' {
+				w = tabSize - col%tabSize
 			}
-			screen.SetContent(sx, sy, ch, nil, tcell.StyleDefault.Background(bg).Foreground(fg))
-		}
-	}
-
-	// Query line at dy=1
-	query := "> " + e.fuzzyQuery
-	if len(query) > boxW-2 {
-		query = query[:boxW-2]
-	}
-	query += strings.Repeat(" ", boxW-2-len(query))
-	qy := boxY + 1
-	for dx, ch := range query {
-		screen.SetContent(boxX+1+dx, qy, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colGreen))
-	}
-
-	// Results start at dy=2
-	maxPathLen := boxW - 4
-	start := e.fuzzyOff
-	resultRows := 0
-	for i := 0; i < maxResults && i+start < len(e.fuzzyResults); i++ {
-		r := e.fuzzyResults[i+start]
-		path := r.path
-		truncOffset := 0
-		visiblePath := path
-		if len(path) > maxPathLen {
-			keepLen := maxPathLen - 3
-			truncOffset = len(path) - keepLen
-			visiblePath = "..." + path[truncOffset:]
-		}
-
-		sy := boxY + 2 + i
-		isSel := (i + start) == e.fuzzyIdx
-
-		// Build match lookup for this path
-		isMatch := make(map[int]bool)
-		for _, mi := range r.matches {
-			isMatch[mi] = true
-		}
-
-		// Draw character by character
-		muted := colOverlay0
-		highlightFg := colText
-		bg := colSurface0
-		if isSel {
-			bg = colBlue
-			highlightFg = colBase
-		}
-		dx := 0
-		skipDots := 0
-		if truncOffset > 0 {
-			skipDots = 3
-		}
-		for _, ch := range visiblePath {
-			fg := muted
-			if dx >= skipDots {
-				origIdx := truncOffset + dx - skipDots
-				if isMatch[origIdx] {
-					fg = highlightFg
+			sx := textX + col - offCol
+			if sx+w > maxX {
+				break
+			}
+			fg := e.tokenColorAt(tab, by, bx)
+			st := base.Foreground(fg)
+			if e.selection.contains(Point{X: bx, Y: by}) {
+				st = st.Background(colSurface1)
+			}
+			for _, m := range matches {
+				if bx >= m.start && bx < m.end {
+					if m.active {
+						st = st.Background(colKeyword).Foreground(colBase)
+					} else {
+						st = st.Background(colSurface2)
+					}
+					break
 				}
 			}
-			if dx < boxW-2 {
-				screen.SetContent(boxX+1+dx, sy, ch, nil, tcell.StyleDefault.Background(bg).Foreground(fg))
+			if ch == '\t' {
+				fillRow(screen, sx, sy, sx+w, st)
+			} else {
+				screen.SetContent(sx, sy, displayRune(ch), nil, st)
 			}
-			dx++
+			col += w
 		}
-		// Pad with spaces
-		for dx < boxW-2 {
-			screen.SetContent(boxX+1+dx, sy, ' ', nil, tcell.StyleDefault.Background(bg))
-			dx++
+
+		// Selection continuing past the end of the line.
+		if e.selection.contains(Point{X: len(line), Y: by}) {
+			eol := textX + bufToDisp(line, len(line)) - offCol
+			fillRow(screen, clamp(eol, textX, maxX), sy, maxX, base.Background(colSurface1))
 		}
-		resultRows++
 	}
 
-	// Scroll indicator on right border
-	total := len(e.fuzzyResults)
-	if total > resultRows {
-		contentH := boxH - 3
-		if contentH > 0 {
-			scrollable := total - resultRows
-			thumbPos := 0
-			if scrollable > 0 {
-				thumbPos = (e.fuzzyOff * contentH) / scrollable
-			}
-			if thumbPos >= contentH {
-				thumbPos = contentH - 1
-			}
-			sy := boxY + 2 + thumbPos
-			screen.SetContent(boxX+boxW-1, sy, '▓', nil, tcell.StyleDefault.Background(colSurface0).Foreground(colOverlay0))
+	overlay := e.showHelp || e.showFuzzy || e.showTextSearch || e.showThemePicker || e.showDiff
+	cursorShown := false
+	if e.mode == modeEditor && !overlay {
+		line := []rune(e.buffer[e.cursor.Y])
+		cx := textX + bufToDisp(line, e.cursor.X) - bufToDisp(line, e.offset.X)
+		cy := contentY + e.cursor.Y - e.offset.Y
+		if cx >= textX && cx < maxX && cy >= contentY && cy < contentY+contentH {
+			screen.ShowCursor(cx, cy)
+			cursorShown = true
 		}
 	}
+	if !cursorShown && e.inputMode == inputNone {
+		screen.HideCursor()
+	}
+
+	switch {
+	case e.showHelp:
+		e.drawHelp(screen)
+	case e.showFuzzy:
+		e.drawFuzzyFinder(screen)
+	case e.showTextSearch:
+		e.drawTextSearch(screen)
+	case e.showThemePicker:
+		e.drawThemePicker(screen)
+	case e.showDiff:
+		e.drawDiffView(screen)
+	}
+	return x, y, width, height
+}
+
+func (e *Editor) drawTabBar(screen tcell.Screen, x, y, width int) {
+	fillRow(screen, x, y, x+width, tcell.StyleDefault.Background(colSurface0))
+	e.tabHits = e.tabHits[:0]
+	tx := x
+	for i := e.tabOffset; i < len(e.openFiles); i++ {
+		seg := " " + e.tabLabel(i) + " "
+		w := textWidth(seg)
+		if tx+w > x+width {
+			break
+		}
+		bg, fg := colSurface0, colSubtext0
+		if i == e.activeTab {
+			bg, fg = colBlue, colBase
+		}
+		drawText(screen, tx, y, x+width, seg, tcell.StyleDefault.Background(bg).Foreground(fg))
+		e.tabHits = append(e.tabHits, tabHit{tx, tx + w, i})
+		tx += w + 1
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Status bar
+
+// shortenDir trims leading path components so dir fits in maxW columns.
+func shortenDir(dir string, maxW int) string {
+	if textWidth(dir) <= maxW {
+		return dir
+	}
+	parts := strings.Split(strings.TrimSuffix(dir, "/"), "/")
+	keep := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		cand := parts[i] + "/" + keep
+		if textWidth(".../"+cand) > maxW {
+			break
+		}
+		keep = cand
+	}
+	if keep == "" {
+		return ""
+	}
+	return ".../" + keep
+}
+
+func (e *Editor) drawStatusBar(screen tcell.Screen, x, y, w int) {
+	base := tcell.StyleDefault.Background(colSurface1)
+	fillRow(screen, x, y, x+w, base)
+
+	modeTag, modeSt := " EDITOR ", base.Foreground(colText)
+	if e.mode == modeSidebar {
+		modeTag, modeSt = " SIDEBAR ", tcell.StyleDefault.Background(colBlue).Foreground(colBase)
+	}
+	nameX := drawText(screen, x, y, x+w, modeTag, modeSt) + 1
+
+	right := fmt.Sprintf("Ln %d/%d, Col %d ", e.cursor.Y+1, len(e.buffer), e.cursor.X+1)
+	if e.git != nil && e.git.branch != "" {
+		right = " @" + e.git.branch + "  " + right
+	}
+	rightX := x + w - textWidth(right)
+	help := " F1 help "
+	helpX := rightX - textWidth(help)
+	limit := helpX - 1
+
+	dirPart, filePart := "", "[No Name]"
+	if e.filename != "" {
+		p := e.displayPath(e.filename)
+		if d := filepath.Dir(p); d != "." {
+			dirPart = d + "/"
+		}
+		filePart = filepath.Base(p)
+	}
+	if e.modified {
+		filePart += " •"
+	}
+	room := limit - nameX - textWidth(filePart)
+	dirPart = shortenDir(dirPart, min(room, 40))
+	nx := drawText(screen, nameX, y, limit, dirPart, base.Foreground(colSubtext0))
+	nx = drawText(screen, nx, y, limit, filePart, base.Foreground(colText))
+
+	if e.message != "" && time.Now().Before(e.msgUntil) {
+		drawText(screen, nx+1, y, limit, " "+e.message+" ", tcell.StyleDefault.Background(colGreen).Foreground(colBase))
+	}
+	drawText(screen, helpX, y, rightX, help, base.Foreground(colGreen))
+	drawText(screen, rightX, y, x+w, right, base.Foreground(colSubtext0))
+}
+
+// ---------------------------------------------------------------------------
+// Overlays
+
+func (e *Editor) drawHelp(screen tcell.Screen) {
+	w, h := screen.Size()
+	boxW := min(64, w-8)
+	boxH := max(10, h-8)
+	boxX := (w - boxW) / 2
+	boxY := (h - boxH) / 2
+	drawBox(screen, boxX, boxY, boxW, boxH, colSurface0)
+
+	maxLines := boxH - 2
+	maxOff := max(0, len(e.helpLines)-maxLines)
+	e.helpOffset = clamp(e.helpOffset, 0, maxOff)
+
+	for i := 0; i < maxLines && i+e.helpOffset < len(e.helpLines); i++ {
+		line := e.helpLines[i+e.helpOffset]
+		trim := strings.TrimSpace(line)
+		fg := colText
+		switch {
+		case trim == "KEYBOARD SHORTCUTS":
+			fg = colBlue
+		case strings.HasPrefix(trim, "─"):
+			fg = colOverlay0
+		case strings.Contains(line, "scroll"):
+			fg = colSubtext0
+		case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") && trim != "":
+			fg = colGreen
+		}
+		drawText(screen, boxX+1, boxY+1+i, boxX+boxW-1, line, tcell.StyleDefault.Background(colSurface0).Foreground(fg))
+	}
+
+	if maxOff > 0 {
+		scroll := fmt.Sprintf(" %d/%d ", e.helpOffset+1, maxOff+1)
+		drawText(screen, boxX+boxW-2-textWidth(scroll), boxY+boxH-1, boxX+boxW-1, scroll,
+			tcell.StyleDefault.Background(colSurface0).Foreground(colSubtext0))
+	}
+}
+
+func (e *Editor) drawFuzzyFinder(screen tcell.Screen) {
+	w, h := screen.Size()
+	count := min(len(e.fuzzyResults), fuzzyRows)
+	boxW := max(20, w-4)
+	boxH := max(4, count+3)
+	boxX := (w - boxW) / 2
+	boxY := max(0, h-boxH-2)
+	drawBox(screen, boxX, boxY, boxW, boxH, colSurface0)
+
+	innerX, innerEnd := boxX+1, boxX+boxW-1
+	bgSt := tcell.StyleDefault.Background(colSurface0)
+	drawText(screen, innerX, boxY+1, innerEnd, "> "+e.fuzzyQuery, bgSt.Foreground(colGreen))
+
+	maxW := innerEnd - innerX
+	for i := 0; i < count && i+e.fuzzyOff < len(e.fuzzyResults); i++ {
+		r := e.fuzzyResults[i+e.fuzzyOff]
+		sy := boxY + 2 + i
+		bg, hl := colSurface0, colText
+		if i+e.fuzzyOff == e.fuzzyIdx {
+			bg, hl = colBlue, colBase
+		}
+		muted := tcell.StyleDefault.Background(bg).Foreground(colOverlay0)
+		match := tcell.StyleDefault.Background(bg).Foreground(hl)
+
+		runes := []rune(r.path)
+		skip := 0
+		sx := innerX
+		if textWidth(r.path) > maxW {
+			// Drop leading runes until the rest fits after "...".
+			for skip < len(runes) && textWidth(string(runes[skip:])) > maxW-3 {
+				skip++
+			}
+			sx = drawText(screen, sx, sy, innerEnd, "...", muted)
+		}
+		mi := 0
+		for j := skip; j < len(runes); j++ {
+			for mi < len(r.matches) && r.matches[mi] < j {
+				mi++
+			}
+			st := muted
+			if mi < len(r.matches) && r.matches[mi] == j {
+				st = match
+			}
+			sx = drawText(screen, sx, sy, innerEnd, string(runes[j]), st)
+		}
+		fillRow(screen, sx, sy, innerEnd, muted)
+	}
+	drawScrollThumb(screen, boxX+boxW-1, boxY+2, boxH-3, e.fuzzyOff, count, len(e.fuzzyResults), colSurface0)
 }
 
 func (e *Editor) drawTextSearch(screen tcell.Screen) {
 	w, h := screen.Size()
-
-	const contextLines = 1
-	const resultRows = 5
-
-	maxResults := e.textSearchRowCount()
-	visibleCount := len(e.textSearchResults)
-	if visibleCount > maxResults {
-		visibleCount = maxResults
-	}
-	headerRows := 2
-	footerRows := 1
-	boxH := visibleCount*resultRows + headerRows + footerRows
-	if boxH < headerRows+footerRows {
-		boxH = headerRows + footerRows
-	}
-	if boxH > h-2 {
-		boxH = h - 2
-	}
-	maxContent := (boxH - headerRows - footerRows) / resultRows
-	if visibleCount > maxContent {
-		visibleCount = maxContent
-	}
-
-	boxW := w - 4
-	if boxW < 40 {
-		boxW = 40
-	}
+	visible := min(len(e.textSearchResults), e.textSearchRowCount())
+	boxH := min(h-2, visible*textCardRows+3)
+	boxW := max(40, w-4)
 	boxX := (w - boxW) / 2
-	boxY := h - boxH - 2
-	if boxY < 0 {
-		boxY = 0
-	}
+	boxY := max(0, h-boxH-2)
+	drawBox(screen, boxX, boxY, boxW, boxH, colSurface0)
 
-	if e.textSearchIdx < e.textSearchOff {
-		e.textSearchOff = e.textSearchIdx
-	}
-	if e.textSearchIdx >= e.textSearchOff+visibleCount && visibleCount > 0 {
-		e.textSearchOff = e.textSearchIdx - visibleCount + 1
-	}
-
-	contentW := boxW - 2
-	innerW := contentW - 2
-
-	for dy := 0; dy < boxH; dy++ {
-		for dx := 0; dx < boxW; dx++ {
-			sx := boxX + dx
-			sy := boxY + dy
-			if sx < 0 || sx >= w || sy < 0 || sy >= h {
-				continue
-			}
-			ch := ' '
-			fg := colText
-			bg := colSurface0
-			switch {
-			case dy == 0 && dx == 0:
-				ch = '╭'
-				fg = colOverlay0
-			case dy == 0 && dx == boxW-1:
-				ch = '╮'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == 0:
-				ch = '╰'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == boxW-1:
-				ch = '╯'
-				fg = colOverlay0
-			case dy == 0 || dy == boxH-1:
-				ch = '─'
-				fg = colOverlay0
-			case dx == 0 || dx == boxW-1:
-				ch = '│'
-				fg = colOverlay0
-			}
-			screen.SetContent(sx, sy, ch, nil, tcell.StyleDefault.Background(bg).Foreground(fg))
-		}
-	}
-
+	bgSt := tcell.StyleDefault.Background(colSurface0)
 	query := "> " + e.textSearchQuery
-	if len([]rune(query)) > contentW {
-		query = string([]rune(query)[:contentW])
+	if e.textSearchLoading {
+		query += "   (indexing…)"
 	}
-	query += strings.Repeat(" ", contentW-len([]rune(query)))
-	for dx, ch := range query {
-		screen.SetContent(boxX+1+dx, boxY+1, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colGreen))
-	}
+	drawText(screen, boxX+1, boxY+1, boxX+boxW-1, query, bgSt.Foreground(colGreen))
 
-	curY := boxY + 2
+	// Keep the selection visible (the window size depends on the screen).
+	listMove(&e.textSearchIdx, &e.textSearchOff, 0, len(e.textSearchResults), max(1, visible))
+
+	cardX := boxX + 1
+	cardW := boxW - 4 // card spans cardX .. cardX+cardW-1
+	textX, textEnd := cardX+1, cardX+cardW-1
+	textW := textEnd - textX
 	queryLen := len([]rune(e.textSearchQuery))
+	curY := boxY + 2
 
-	for i := 0; i+e.textSearchOff < len(e.textSearchResults) && i < visibleCount && curY+resultRows <= boxY+boxH-1; i++ {
-		r := e.textSearchResults[i+e.textSearchOff]
+	for i := 0; i < visible && i+e.textSearchOff < len(e.textSearchResults); i++ {
 		idx := i + e.textSearchOff
+		r := e.textSearchResults[idx]
 		isSel := idx == e.textSearchIdx
-		borderFg := colOverlay0
+		borderSt := bgSt.Foreground(colOverlay0)
 		if isSel {
-			borderFg = colBlue
-		}
-
-		if isSel && innerW > 0 {
-			lineLen := len([]rune(r.line))
-			desiredPos := innerW / 3
-			newOff := r.matchCol - desiredPos
-			if newOff < 0 {
-				newOff = 0
-			}
-			if lineLen > innerW && newOff > lineLen-innerW {
-				newOff = lineLen - innerW
-			}
-			if lineLen <= innerW {
-				newOff = 0
-			}
-			e.textSearchHOff = newOff
+			borderSt = bgSt.Foreground(colBlue)
 		}
 
 		hOff := 0
 		if isSel {
+			if e.textSearchHOffIdx != idx {
+				// Auto-scroll so the match is in view; Left/Right adjust it afterwards.
+				lineLen := len([]rune(r.line))
+				e.textSearchHOff = clamp(r.matchCol-textW/3, 0, max(0, lineLen-textW))
+				e.textSearchHOffIdx = idx
+			}
 			hOff = e.textSearchHOff
 		}
 
-		// Top border: ┌── file.go:42 ──────────┐
-		label := r.filePath + ":" + fmt.Sprint(r.lineNum)
-		labelRunes := []rune(label)
-		topRunes := make([]rune, innerW)
-		topRunes[0] = '┌'
-		topRunes[innerW-1] = '┐'
-		for dx := 1; dx < innerW-1; dx++ {
-			labelIdx := dx - 1
-			if labelIdx >= 0 && labelIdx < len(labelRunes) {
-				topRunes[dx] = labelRunes[labelIdx]
-			} else {
-				topRunes[dx] = '─'
-			}
+		// Top border with the file label.
+		screen.SetContent(cardX, curY, '┌', nil, borderSt)
+		lx := drawText(screen, textX, curY, textEnd, r.filePath+":"+strconv.Itoa(r.lineNum), borderSt)
+		for ; lx < textEnd; lx++ {
+			screen.SetContent(lx, curY, '─', nil, borderSt)
 		}
-		for dx := 0; dx < innerW; dx++ {
-			screen.SetContent(boxX+1+dx, curY, topRunes[dx], nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-		}
+		screen.SetContent(textEnd, curY, '┐', nil, borderSt)
 		curY++
 
-		// draw a content line with left/right borders
-		drawLine := func(text string, fg tcell.Color) {
-			textRunes := []rune(text)
-			screen.SetContent(boxX+1, curY, '│', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-			for dx := 1; dx < innerW-1; dx++ {
-				bufIdx := hOff + dx - 1
-				ch := ' '
-				if bufIdx >= 0 && bufIdx < len(textRunes) {
-					ch = textRunes[bufIdx]
+		drawLine := func(text string, matchCol int) {
+			screen.SetContent(cardX, curY, '│', nil, borderSt)
+			runes := []rune(text)
+			sx := textX
+			for j := hOff; j < len(runes); j++ {
+				st := bgSt.Foreground(colSubtext0)
+				if matchCol >= 0 {
+					st = bgSt.Foreground(colText)
+					if j >= matchCol && j < matchCol+queryLen {
+						st = tcell.StyleDefault.Background(colKeyword).Foreground(colBase)
+					}
 				}
-				screen.SetContent(boxX+1+dx, curY, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(fg))
+				ch := runes[j]
+				if ch == '\t' {
+					ch = ' '
+				}
+				next := drawText(screen, sx, curY, textEnd, string(ch), st)
+				if next == sx {
+					break
+				}
+				sx = next
 			}
-			screen.SetContent(boxX+innerW, curY, '│', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
+			fillRow(screen, sx, curY, textEnd, bgSt)
+			screen.SetContent(textEnd, curY, '│', nil, borderSt)
 			curY++
 		}
 
-		// Context above
-		if len(r.before) > contextLines {
-			r.before = r.before[len(r.before)-contextLines:]
+		before := ""
+		if len(r.before) > 0 {
+			before = r.before[len(r.before)-1]
 		}
-		for _, bl := range r.before {
-			drawLine(bl, colSubtext0)
+		after := ""
+		if len(r.after) > 0 {
+			after = r.after[0]
 		}
-		for pad := len(r.before); pad < contextLines; pad++ {
-			drawLine("", colSubtext0)
-		}
+		drawLine(before, -1)
+		drawLine(r.line, r.matchCol)
+		drawLine(after, -1)
 
-		// Match line
-		matchRunes := []rune(r.line)
-		screen.SetContent(boxX+1, curY, '│', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-		for dx := 1; dx < innerW-1; dx++ {
-			bufIdx := hOff + dx - 1
-			ch := ' '
-			if bufIdx >= 0 && bufIdx < len(matchRunes) {
-				ch = matchRunes[bufIdx]
-			}
-			if queryLen > 0 && bufIdx >= r.matchCol && bufIdx < r.matchCol+queryLen {
-				screen.SetContent(boxX+1+dx, curY, ch, nil, tcell.StyleDefault.Background(colKeyword).Foreground(colBase))
-			} else {
-				screen.SetContent(boxX+1+dx, curY, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colText))
-			}
+		screen.SetContent(cardX, curY, '└', nil, borderSt)
+		for bx := textX; bx < textEnd; bx++ {
+			screen.SetContent(bx, curY, '─', nil, borderSt)
 		}
-		screen.SetContent(boxX+innerW, curY, '│', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-		curY++
-
-		// Context below
-		if len(r.after) > contextLines {
-			r.after = r.after[:contextLines]
-		}
-		for _, al := range r.after {
-			drawLine(al, colSubtext0)
-		}
-		for pad := len(r.after); pad < contextLines; pad++ {
-			drawLine("", colSubtext0)
-		}
-
-		// Bottom border
-		screen.SetContent(boxX+1, curY, '└', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-		for dx := 1; dx < innerW-1; dx++ {
-			screen.SetContent(boxX+1+dx, curY, '─', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
-		}
-		screen.SetContent(boxX+innerW, curY, '┘', nil, tcell.StyleDefault.Background(colSurface0).Foreground(borderFg))
+		screen.SetContent(textEnd, curY, '┘', nil, borderSt)
 		curY++
 	}
-
-	total := len(e.textSearchResults)
-	visibleRows := (boxH - 3) / resultRows
-	if total > visibleRows {
-		contentHInner := boxH - 3
-		scrollable := total - visibleRows
-		thumbPos := 0
-		if scrollable > 0 {
-			thumbPos = (e.textSearchOff * contentHInner) / scrollable
-		}
-		if thumbPos >= contentHInner {
-			thumbPos = contentHInner - 1
-		}
-		sy := boxY + 2 + thumbPos
-		screen.SetContent(boxX+boxW-1, sy, '▓', nil, tcell.StyleDefault.Background(colSurface0).Foreground(colOverlay0))
-	}
+	drawScrollThumb(screen, boxX+boxW-1, boxY+2, boxH-3, e.textSearchOff, visible, len(e.textSearchResults), colSurface0)
 }
 
 func (e *Editor) drawThemePicker(screen tcell.Screen) {
 	w, h := screen.Size()
-
-	listH := len(themes)
 	rows := e.themePickerRowCount()
-	if rows > listH {
-		rows = listH
-	}
-	boxH := rows + 4
-	if boxH > h-2 {
-		boxH = h - 2
-	}
-	boxW := 40
-	if boxW > w-4 {
-		boxW = w - 4
-	}
+	boxH := min(h-2, rows+4)
+	boxW := min(40, w-4)
 	boxX := (w - boxW) / 2
 	boxY := (h - boxH) / 2
+	drawBox(screen, boxX, boxY, boxW, boxH, colSurface0)
 
-	if e.themePickerIdx < e.themePickerOff {
-		e.themePickerOff = e.themePickerIdx
-	}
-	if e.themePickerIdx >= e.themePickerOff+rows && rows > 0 {
-		e.themePickerOff = e.themePickerIdx - rows + 1
-	}
+	bgSt := tcell.StyleDefault.Background(colSurface0)
+	innerEnd := boxX + boxW - 1
+	drawText(screen, boxX+1, boxY+1, innerEnd, " Themes ", bgSt.Foreground(colBlue))
 
-	for dy := 0; dy < boxH; dy++ {
-		for dx := 0; dx < boxW; dx++ {
-			sx := boxX + dx
-			sy := boxY + dy
-			if sx < 0 || sx >= w || sy < 0 || sy >= h {
-				continue
-			}
-			ch := ' '
-			fg := colText
-			bg := colSurface0
-			switch {
-			case dy == 0 && dx == 0:
-				ch = '╭'
-				fg = colOverlay0
-			case dy == 0 && dx == boxW-1:
-				ch = '╮'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == 0:
-				ch = '╰'
-				fg = colOverlay0
-			case dy == boxH-1 && dx == boxW-1:
-				ch = '╯'
-				fg = colOverlay0
-			case dy == 0 || dy == boxH-1:
-				ch = '─'
-				fg = colOverlay0
-			case dx == 0 || dx == boxW-1:
-				ch = '│'
-				fg = colOverlay0
-			}
-			screen.SetContent(sx, sy, ch, nil, tcell.StyleDefault.Background(bg).Foreground(fg))
-		}
-	}
-
-	title := " Themes "
-	titleRunes := []rune(title)
-	for dx, ch := range titleRunes {
-		screen.SetContent(boxX+1+dx, boxY+1, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colBlue))
-	}
-
-	contentW := boxW - 2
+	listMove(&e.themePickerIdx, &e.themePickerOff, 0, len(themes), rows)
 	for i := 0; i < rows && i+e.themePickerOff < len(themes); i++ {
 		idx := i + e.themePickerOff
-		name := themes[idx].Name
-		sy := boxY + 2 + i
-
+		st := bgSt.Foreground(colText)
 		if idx == e.themePickerIdx {
-			for dx := 0; dx < contentW; dx++ {
-				ch := ' '
-				fg := colBase
-				if dx < len(name) {
-					ch = rune(name[dx])
-				}
-				screen.SetContent(boxX+1+dx, sy, ch, nil, tcell.StyleDefault.Background(colBlue).Foreground(fg))
-			}
-		} else {
-			for dx := 0; dx < contentW; dx++ {
-				ch := ' '
-				fg := colText
-				if dx < len(name) {
-					ch = rune(name[dx])
-				}
-				screen.SetContent(boxX+1+dx, sy, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(fg))
-			}
+			st = tcell.StyleDefault.Background(colBlue).Foreground(colBase)
 		}
+		sy := boxY + 2 + i
+		end := drawText(screen, boxX+1, sy, innerEnd, themes[idx].Name, st)
+		fillRow(screen, end, sy, innerEnd, st)
 	}
+	drawScrollThumb(screen, innerEnd, boxY+2, rows, e.themePickerOff, rows, len(themes), colSurface0)
 
-	total := len(themes)
-	if total > rows {
-		contentHInner := boxH - 4
-		scrollable := total - rows
-		thumbPos := 0
-		if scrollable > 0 {
-			thumbPos = (e.themePickerOff * contentHInner) / scrollable
-		}
-		if thumbPos >= contentHInner {
-			thumbPos = contentHInner - 1
-		}
-		sy := boxY + 2 + thumbPos
-		screen.SetContent(boxX+boxW-1, sy, '▓', nil, tcell.StyleDefault.Background(colSurface0).Foreground(colOverlay0))
-	}
-
-	// instruction line
-	help := "↑↓ browse  ·  Enter select  ·  Esc cancel"
-	helpRunes := []rune(help)
-	helpY := boxY + boxH - 1
-	for dx, ch := range helpRunes {
-		sx := boxX + 1 + dx
-		if sx >= boxX+boxW-1 {
-			break
-		}
-		screen.SetContent(sx, helpY, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colSubtext0))
-	}
+	drawText(screen, boxX+1, boxY+boxH-1, innerEnd, "↑↓ browse  ·  Enter select  ·  Esc cancel", bgSt.Foreground(colSubtext0))
 }
 
 func (e *Editor) drawDiffView(screen tcell.Screen) {
 	w, h := screen.Size()
+	boxW := max(40, w-4)
+	boxH := max(10, h-4)
+	boxX, boxY := 2, 2
+	drawBox(screen, boxX, boxY, boxW, boxH, colSurface0)
 
-	margin := 2
-	boxW := w - margin*2
-	if boxW < 40 {
-		boxW = 40
-	}
-	boxH := h - margin*2
-	if boxH < 10 {
-		boxH = 10
-	}
-	boxX := margin
-	boxY := margin
+	bgSt := tcell.StyleDefault.Background(colSurface0)
+	drawText(screen, boxX+1, boxY, boxX+boxW-1, " DIFF ", bgSt.Foreground(colBlue))
 
 	contentH := boxH - 2
-	contentW := boxW - 2
-
-	topLeft, topRight, botLeft, botRight := '╭', '╮', '╰', '╯'
-	hoz, vert := '─', '│'
-
-	for dy := 0; dy < boxH; dy++ {
-		for dx := 0; dx < boxW; dx++ {
-			sx := boxX + dx
-			sy := boxY + dy
-			if sx < 0 || sx >= w || sy < 0 || sy >= h {
-				continue
-			}
-			ch := ' '
-			fg := colOverlay0
-			bg := colSurface0
-			switch {
-			case dy == 0 && dx == 0:
-				ch = topLeft
-			case dy == 0 && dx == boxW-1:
-				ch = topRight
-			case dy == boxH-1 && dx == 0:
-				ch = botLeft
-			case dy == boxH-1 && dx == boxW-1:
-				ch = botRight
-			case dy == 0 || dy == boxH-1:
-				ch = hoz
-			case dx == 0 || dx == boxW-1:
-				ch = vert
-			default:
-				fg = colText
-				if dy == 1 {
-					bg = colMantle
-					fg = colBlue
-				}
-			}
-			st := tcell.StyleDefault.Background(bg).Foreground(fg)
-			screen.SetContent(sx, sy, ch, nil, st)
-		}
-	}
-
-	title := " DIFF "
-	for dx, ch := range title {
-		screen.SetContent(boxX+1+dx, boxY, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colBlue))
-	}
-
+	innerX, innerEnd := boxX+1, boxX+boxW-1
 	lineY := boxY + 1
-
 	for i := e.diffOff; i < len(e.diffLines) && lineY < boxY+boxH-1; i++ {
 		dl := e.diffLines[i]
-		isCur := dl.hunkIdx == e.diffIdx
-
 		bg := colSurface0
-		fg := colText
-		prefix := ' '
-
+		if dl.hunkIdx == e.diffIdx {
+			bg = colSurface1
+		}
+		st := tcell.StyleDefault.Background(bg)
+		prefix, fg := "  ", colText
 		switch dl.op {
 		case '-':
-			fg = colRed
-			prefix = '─'
-			if isCur {
-				bg = colSurface1
-			}
+			prefix, fg = "- ", colRed
 		case '+':
-			fg = colGreen
-			prefix = '+'
-			if isCur {
-				bg = colSurface1
-			}
-		default:
-			prefix = ' '
-			if isCur {
-				bg = colSurface1
-			}
+			prefix, fg = "+ ", colGreen
 		}
-
-		text := []rune{prefix, ' '}
-		text = append(text, []rune(dl.text)...)
-		if len(text) > contentW {
-			text = text[:contentW]
-		}
-		for dx, ch := range text {
-			sx := boxX + 1 + dx
-			st := tcell.StyleDefault.Background(bg).Foreground(fg)
-			if dl.op == '-' && isCur {
-				if ch == '─' {
-					st = tcell.StyleDefault.Background(bg).Foreground(colRed)
-				} else {
-					st = tcell.StyleDefault.Background(bg).Foreground(colText)
-				}
-			}
-			screen.SetContent(sx, lineY, ch, nil, st)
-		}
-		for dx := len(text); dx < contentW; dx++ {
-			screen.SetContent(boxX+1+dx, lineY, ' ', nil, tcell.StyleDefault.Background(bg))
-		}
+		x := drawText(screen, innerX, lineY, innerEnd, prefix, st.Foreground(fg))
+		x = drawText(screen, x, lineY, innerEnd, strings.ReplaceAll(dl.text, "\t", "    "), st.Foreground(fg))
+		fillRow(screen, x, lineY, innerEnd, st)
 		lineY++
 	}
+	drawScrollThumb(screen, boxX+boxW-1, boxY+1, contentH, e.diffOff, contentH, len(e.diffLines), colSurface0)
 
-	total := len(e.diffLines)
-	if total > contentH {
-		scrollH := contentH
-		scrollable := total - contentH
-		thumbPos := 0
-		if scrollable > 0 {
-			thumbPos = (e.diffOff * scrollH) / scrollable
-		}
-		if thumbPos >= scrollH {
-			thumbPos = scrollH - 1
-		}
-		sy := boxY + 2 + thumbPos
-		if sy < boxY+boxH-1 {
-			screen.SetContent(boxX+boxW-1, sy, '▓', nil, tcell.StyleDefault.Background(colSurface0).Foreground(colOverlay0))
-		}
-	}
 	help := fmt.Sprintf(" %d/%d  ·  ↑↓ hunk  ·  Enter revert  ·  Esc close ", e.diffIdx+1, len(e.diffHunks))
-	helpY := boxY + boxH - 1
-	for dx, ch := range help {
-		sx := boxX + 1 + dx
-		if sx >= boxX+boxW-1 {
-			break
-		}
-		screen.SetContent(sx, helpY, ch, nil, tcell.StyleDefault.Background(colSurface0).Foreground(colSubtext0))
-	}
+	drawText(screen, boxX+1, boxY+boxH-1, innerEnd, help, bgSt.Foreground(colSubtext0))
 }

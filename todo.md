@@ -1,0 +1,1 @@
+- [ ] Improve uno/redo batching; Perhaps only typing should be batched, and other actions should be left individual.

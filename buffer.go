@@ -1,17 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
-	"strconv"
 	"strings"
+	"sync"
 )
 
 type Point struct{ X, Y int }
+
+// before reports whether p comes before q in buffer order.
+func (p Point) before(q Point) bool {
+	return p.Y < q.Y || (p.Y == q.Y && p.X < q.X)
+}
 
 type Selection struct {
 	Active bool
@@ -19,24 +24,63 @@ type Selection struct {
 	End    Point
 }
 
+// ordered returns the selection endpoints with the earlier one first.
+func (s Selection) ordered() (Point, Point) {
+	if s.End.before(s.Start) {
+		return s.End, s.Start
+	}
+	return s.Start, s.End
+}
+
+// contains reports whether p lies inside the selection (end exclusive).
+func (s Selection) contains(p Point) bool {
+	if !s.Active {
+		return false
+	}
+	start, end := s.ordered()
+	return !p.before(start) && p.before(end)
+}
+
 type undoState struct {
 	buffer    []string
 	cursor    Point
 	selection Selection
-	modified  bool
+	seq       int
 }
 
 type FileTab struct {
-	filename     string
-	filepath     string
+	filename     string // path as given when opened (used for display and language detection)
+	filepath     string // absolute path
 	buffer       []string
 	cursor       Point
 	offset       Point
 	selection    Selection
 	modified     bool
+	crlf         bool // file uses CRLF line endings; restored on save
 	syntaxTokens []syntaxToken
+	tokensDirty  bool // buffer changed since syntaxTokens were computed
 	gitLineStat  []byte
-	headContent  string
+	inHead       bool     // file exists in the HEAD commit
+	headLines    []string // file content at HEAD, split into lines
+
+	undoStack []undoState
+	redoStack []undoState
+	lastOp    int
+	seq       int // identifies the current buffer version
+	nextSeq   int
+	savedSeq  int // version last read from or written to disk
+}
+
+func newTab() *FileTab {
+	return &FileTab{buffer: []string{""}}
+}
+
+// path returns the tab's absolute path, falling back to its display name.
+func (t *FileTab) path() string {
+	if t.filepath != "" {
+		return t.filepath
+	}
+	return t.filename
 }
 
 func (e *Editor) activeFile() *FileTab {
@@ -59,107 +103,95 @@ func undoGroup(op int) int {
 	return op
 }
 
-func (e *Editor) saveUndoState(op int) {
-	if op != opNone && undoGroup(op) == undoGroup(e.lastOp) && len(e.undoStack) > 0 {
-		return
-	}
-	state := undoState{
-		buffer:    append([]string{}, e.buffer...),
+func (e *Editor) snapshot() undoState {
+	return undoState{
+		buffer:    append([]string(nil), e.buffer...),
 		cursor:    e.cursor,
 		selection: e.selection,
-		modified:  e.modified,
+		seq:       e.activeFile().seq,
 	}
-	e.undoStack = append(e.undoStack, state)
-	if len(e.undoStack) > maxUndo {
-		e.undoStack = e.undoStack[1:]
+}
+
+// saveUndoState records the buffer before a modification. Consecutive edits
+// of the same kind are merged into one undo step until breakUndoGroup is called.
+func (e *Editor) saveUndoState(op int) {
+	t := e.activeFile()
+	if op != opNone && undoGroup(op) == undoGroup(t.lastOp) && len(t.undoStack) > 0 {
+		return
 	}
-	e.redoStack = nil
-	e.lastOp = op
+	t.undoStack = append(t.undoStack, e.snapshot())
+	if len(t.undoStack) > maxUndo {
+		t.undoStack = append([]undoState(nil), t.undoStack[1:]...)
+	}
+	t.redoStack = nil
+	t.lastOp = op
+	t.nextSeq++
+	t.seq = t.nextSeq
+}
+
+// breakUndoGroup makes the next edit start a new undo step.
+func (e *Editor) breakUndoGroup() {
+	e.activeFile().lastOp = opNone
+}
+
+func (e *Editor) restoreUndoState(s undoState) {
+	t := e.activeFile()
+	e.buffer = s.buffer
+	e.cursor = s.cursor
+	e.selection = s.selection
+	t.seq = s.seq
+	t.lastOp = opNone
+	e.cursorInBounds()
+	e.scrollCursor()
+	e.setModified()
 }
 
 func (e *Editor) undo() {
-	if len(e.undoStack) == 0 {
+	t := e.activeFile()
+	if len(t.undoStack) == 0 {
 		e.msg("no undo history")
 		return
 	}
-	redo := undoState{
-		buffer:    append([]string{}, e.buffer...),
-		cursor:    e.cursor,
-		selection: e.selection,
-		modified:  e.modified,
-	}
-	e.redoStack = append(e.redoStack, redo)
-
-	state := e.undoStack[len(e.undoStack)-1]
-	e.undoStack = e.undoStack[:len(e.undoStack)-1]
-
-	e.buffer = state.buffer
-	e.cursor = state.cursor
-	e.selection = state.selection
-	e.modified = state.modified
-	e.openFiles[e.activeTab].buffer = e.buffer
-	e.openFiles[e.activeTab].cursor = e.cursor
-	e.openFiles[e.activeTab].selection = e.selection
-	e.openFiles[e.activeTab].modified = e.modified
-	e.openFiles[e.activeTab].syntaxTokens = nil
-	e.lastOp = opNone
-	e.cursorInBounds()
-	e.centerOnCursor()
-	e.updateGitLineStat()
+	t.redoStack = append(t.redoStack, e.snapshot())
+	s := t.undoStack[len(t.undoStack)-1]
+	t.undoStack = t.undoStack[:len(t.undoStack)-1]
+	e.restoreUndoState(s)
 	e.msg("undo")
 }
 
 func (e *Editor) redo() {
-	if len(e.redoStack) == 0 {
+	t := e.activeFile()
+	if len(t.redoStack) == 0 {
 		e.msg("no redo history")
 		return
 	}
-	undo := undoState{
-		buffer:    append([]string{}, e.buffer...),
-		cursor:    e.cursor,
-		selection: e.selection,
-		modified:  e.modified,
-	}
-	e.undoStack = append(e.undoStack, undo)
-
-	state := e.redoStack[len(e.redoStack)-1]
-	e.redoStack = e.redoStack[:len(e.redoStack)-1]
-
-	e.buffer = state.buffer
-	e.cursor = state.cursor
-	e.selection = state.selection
-	e.modified = state.modified
-	e.openFiles[e.activeTab].buffer = e.buffer
-	e.openFiles[e.activeTab].cursor = e.cursor
-	e.openFiles[e.activeTab].selection = e.selection
-	e.openFiles[e.activeTab].modified = e.modified
-	e.openFiles[e.activeTab].syntaxTokens = nil
-	e.lastOp = opNone
-	e.cursorInBounds()
-	e.centerOnCursor()
-	e.updateGitLineStat()
+	t.undoStack = append(t.undoStack, e.snapshot())
+	s := t.redoStack[len(t.redoStack)-1]
+	t.redoStack = t.redoStack[:len(t.redoStack)-1]
+	e.restoreUndoState(s)
 	e.msg("redo")
 }
 
+// setModified must be called after every buffer change. It updates the
+// modified flag and schedules re-tokenization and git line stats.
 func (e *Editor) setModified() {
-	e.modified = true
-	if e.activeTab < len(e.openFiles) {
-		e.openFiles[e.activeTab].modified = true
-		e.openFiles[e.activeTab].syntaxTokens = nil
-	}
-	e.gitDirty = true
-	e.tokenizeDebounce = 5
+	t := e.activeFile()
+	e.modified = t.seq != t.savedSeq
+	t.modified = e.modified
+	t.buffer = e.buffer
+	t.tokensDirty = true
+	e.scheduleReparse()
 }
 
 func (e *Editor) saveCurrentTab() {
 	if e.activeTab < len(e.openFiles) {
-		e.openFiles[e.activeTab].buffer = e.buffer
-		e.openFiles[e.activeTab].cursor = e.cursor
-		e.openFiles[e.activeTab].offset = e.offset
-		e.openFiles[e.activeTab].selection = e.selection
-		e.openFiles[e.activeTab].filename = e.filename
-		e.openFiles[e.activeTab].modified = e.modified
-		e.openFiles[e.activeTab].syntaxTokens = nil
+		t := e.openFiles[e.activeTab]
+		t.buffer = e.buffer
+		t.cursor = e.cursor
+		t.offset = e.offset
+		t.selection = e.selection
+		t.filename = e.filename
+		t.modified = e.modified
 	}
 }
 
@@ -175,19 +207,32 @@ func (e *Editor) restoreTab(idx int) {
 	e.filename = t.filename
 	e.modified = t.modified
 	e.activeTab = idx
+	e.haveWantX = false
 	e.adjustTabOffset()
 	e.gitDirty = true
+	if t.tokensDirty {
+		e.scheduleReparse()
+	}
 }
 
-func (e *Editor) tabWidth(t *FileTab) int {
+func (e *Editor) tabLabel(i int) string {
+	t := e.openFiles[i]
 	label := filepath.Base(t.filename)
 	if t.filename == "" {
 		label = "untitled"
 	}
-	if t.modified {
+	modified := t.modified
+	if i == e.activeTab {
+		modified = e.modified
+	}
+	if modified {
 		label += " •"
 	}
-	return len([]rune(" " + label + " ")) + 1
+	return label
+}
+
+func (e *Editor) tabWidth(i int) int {
+	return textWidth(" "+e.tabLabel(i)+" ") + 1
 }
 
 func (e *Editor) adjustTabOffset() {
@@ -195,192 +240,228 @@ func (e *Editor) adjustTabOffset() {
 		e.tabOffset = 0
 		return
 	}
-
 	if e.activeTab < e.tabOffset {
 		e.tabOffset = e.activeTab
 	}
 
-	_, _, w, _ := e.editorBox.GetRect()
-	availW := w
-
-	x := 0
-	targetEnd := 0
-	for i := e.tabOffset; i < len(e.openFiles); i++ {
-		w := e.tabWidth(e.openFiles[i])
-		pos := x + w
-		if i == e.activeTab {
-			targetEnd = pos
-		}
-		x = pos
-	}
-
+	_, _, availW, _ := e.editorBox.GetRect()
 	if availW < 40 {
 		availW = 40
 	}
 
+	targetEnd := 0
+	for i := e.tabOffset; i <= e.activeTab; i++ {
+		targetEnd += e.tabWidth(i)
+	}
 	for targetEnd > availW && e.tabOffset < e.activeTab {
-		targetEnd -= e.tabWidth(e.openFiles[e.tabOffset])
+		targetEnd -= e.tabWidth(e.tabOffset)
 		e.tabOffset++
 	}
+}
+
+func (e *Editor) switchToTab(idx int) {
+	if idx == e.activeTab || idx < 0 || idx >= len(e.openFiles) {
+		return
+	}
+	e.saveCurrentTab()
+	e.restoreTab(idx)
+	e.refreshGitTab()
 }
 
 func (e *Editor) switchTab(dir int) {
 	if len(e.openFiles) < 2 {
 		return
 	}
-	e.saveCurrentTab()
-	next := (e.activeTab + dir) % len(e.openFiles)
-	if next < 0 {
-		next = len(e.openFiles) - 1
-	}
-	e.restoreTab(next)
-	e.msg("tab: " + filepath.Base(e.openFiles[next].filename))
-	e.refreshGitTab()
+	next := (e.activeTab + dir + len(e.openFiles)) % len(e.openFiles)
+	e.switchToTab(next)
+	e.msg("tab: " + e.tabLabel(next))
 }
 
 func (e *Editor) closeTab() {
-	if len(e.openFiles) <= 1 {
-		e.buffer = []string{""}
-		e.cursor = Point{}
-		e.offset = Point{}
-		e.filename = ""
-		e.modified = false
-		e.selection = Selection{}
-		e.openFiles[0].buffer = []string{""}
-		e.openFiles[0].cursor = Point{}
-		e.openFiles[0].offset = Point{}
-		e.openFiles[0].filename = ""
-		e.openFiles[0].modified = false
-		e.msg("closed tab")
-		e.mode = "sidebar"
-		e.app.SetFocus(e.sidebar)
+	if e.modified {
+		e.confirm("discard changes to "+e.tabLabel(e.activeTab)+"?", e.forceCloseTab)
 		return
 	}
-	e.saveCurrentTab()
+	e.forceCloseTab()
+}
+
+func (e *Editor) forceCloseTab() {
+	if len(e.openFiles) <= 1 {
+		e.openFiles[0] = newTab()
+		e.restoreTab(0)
+		e.msg("closed tab")
+		if e.showSidebar {
+			e.setMode(modeSidebar)
+		}
+		return
+	}
 	idx := e.activeTab
 	e.openFiles = append(e.openFiles[:idx], e.openFiles[idx+1:]...)
-	if e.activeTab >= len(e.openFiles) {
-		e.activeTab = len(e.openFiles) - 1
+	if idx >= len(e.openFiles) {
+		idx = len(e.openFiles) - 1
 	}
-	e.restoreTab(e.activeTab)
+	e.restoreTab(idx)
+	e.refreshGitTab()
 	e.msg("closed tab")
 }
 
-const maxFileSize = 10 * 1024 * 1024
+// findTab returns the index of the tab holding absPath, or -1.
+func (e *Editor) findTab(absPath string) int {
+	for i, t := range e.openFiles {
+		if t.filepath != "" && t.filepath == absPath {
+			return i
+		}
+	}
+	return -1
+}
+
+// isPristine reports whether the only open tab is an untouched untitled buffer.
+func (e *Editor) isPristine() bool {
+	return len(e.openFiles) == 1 && e.filename == "" && !e.modified &&
+		len(e.buffer) == 1 && e.buffer[0] == ""
+}
+
+// openTab adds a tab (or replaces a pristine untitled one) and activates it.
+func (e *Editor) openTab(t *FileTab) {
+	if e.isPristine() {
+		e.openFiles[0] = t
+		e.restoreTab(0)
+		return
+	}
+	e.saveCurrentTab()
+	e.openFiles = append(e.openFiles, t)
+	e.restoreTab(len(e.openFiles) - 1)
+}
+
+const (
+	maxFileSize = 10 * 1024 * 1024
+	maxLines    = 100000
+	maxLineLen  = 10000
+)
 
 func isValidBuffer(buf []string) bool {
-	if len(buf) > 100000 {
+	if len(buf) > maxLines {
 		return false
 	}
 	for _, line := range buf {
-		if len([]rune(line)) > 10000 {
+		if len(line) > maxLineLen && len([]rune(line)) > maxLineLen {
 			return false
 		}
 	}
 	return true
 }
 
-func (e *Editor) loadFile(path string) bool {
+// readFileLines reads a text file and splits it into lines, stripping CRLF.
+func readFileLines(path string) (lines []string, crlf bool, err error) {
 	fi, err := os.Stat(path)
-	if err == nil && fi.Size() > maxFileSize {
-		e.msg("error: file too large (" + fmt.Sprintf("%d", fi.Size()/(1024*1024)) + "MB, max 10MB)")
-		return false
+	if err != nil {
+		return nil, false, err
 	}
-
-	if isBinaryContent(path) {
-		e.msg("error: cannot open binary file")
-		return false
+	if fi.IsDir() {
+		return nil, false, fmt.Errorf("%s is a directory", filepath.Base(path))
 	}
-
-	for i, tab := range e.openFiles {
-		if tab.filename == path {
-			e.saveCurrentTab()
-			e.restoreTab(i)
-			e.msg("switched to " + filepath.Base(path))
-			e.refreshGit()
-			return true
-		}
+	if fi.Size() > maxFileSize {
+		return nil, false, fmt.Errorf("file too large (%dMB, max 10MB)", fi.Size()/(1024*1024))
 	}
-
-	if len(e.openFiles) == 1 && e.openFiles[0].filename == "" && len(e.openFiles[0].buffer) == 1 && e.openFiles[0].buffer[0] == "" {
-		tab := e.openFiles[0]
-		data, err := os.ReadFile(path)
-		if err != nil {
-			e.msg("error: " + err.Error())
-			return false
-		}
-		tab.buffer = strings.Split(string(data), "\n")
-		if len(tab.buffer) == 0 {
-			tab.buffer = []string{""}
-		}
-		if !isValidBuffer(tab.buffer) {
-			tab.buffer = []string{""}
-			e.msg("error: file has too many lines or a line is too long")
-			return false
-		}
-		tab.filename = path
-		tab.filepath, _ = filepath.Abs(path)
-		tab.syntaxTokens = nil
-		e.undoStack = nil
-		e.redoStack = nil
-		e.restoreTab(0)
-		e.msg("opened " + filepath.Base(path))
-		e.refreshGit()
-		return true
-	}
-
 	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if isBinaryData(data) {
+		return nil, false, fmt.Errorf("cannot open binary file")
+	}
+	content := string(data)
+	if strings.Contains(content, "\r\n") {
+		crlf = true
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+	}
+	lines = strings.Split(content, "\n")
+	if !isValidBuffer(lines) {
+		return nil, false, fmt.Errorf("file has too many lines or a line is too long")
+	}
+	return lines, crlf, nil
+}
+
+func (e *Editor) loadFile(path string) bool {
+	absPath, err := filepath.Abs(path)
 	if err != nil {
 		e.msg("error: " + err.Error())
 		return false
 	}
-	e.saveCurrentTab()
-	content := string(data)
-	buf := strings.Split(content, "\n")
-	if len(buf) == 0 {
-		buf = []string{""}
+	if i := e.findTab(absPath); i >= 0 {
+		e.switchToTab(i)
+		e.msg("switched to " + filepath.Base(path))
+		return true
 	}
-	if !isValidBuffer(buf) {
-		e.msg("error: file has too many lines or a line is too long")
+	buf, crlf, err := readFileLines(path)
+	if err != nil {
+		e.msg("error: " + err.Error())
 		return false
 	}
-	absPath, _ := filepath.Abs(path)
-	e.openFiles = append(e.openFiles, &FileTab{
-		filename:     path,
-		filepath:     absPath,
-		buffer:       buf,
-		syntaxTokens: nil,
-	})
-	e.undoStack = nil
-	e.redoStack = nil
-	e.restoreTab(len(e.openFiles) - 1)
+	e.openTab(&FileTab{filename: path, filepath: absPath, buffer: buf, crlf: crlf})
 	e.msg("opened " + filepath.Base(path))
-	e.refreshGit()
+	e.refreshGitTab()
 	return true
 }
 
-func (e *Editor) saveFile(path string) {
-	data := []byte(strings.Join(e.buffer, "\n"))
-	if err := os.WriteFile(path, data, 0644); err != nil {
+func (e *Editor) saveFile(path string) bool {
+	t := e.activeFile()
+	absPath, err := filepath.Abs(path)
+	if err != nil {
 		e.msg("error: " + err.Error())
-		return
+		return false
+	}
+	if i := e.findTab(absPath); i >= 0 && i != e.activeTab {
+		e.msg("error: " + filepath.Base(path) + " is open in another tab")
+		return false
+	}
+	sep := "\n"
+	if t.crlf {
+		sep = "\r\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		e.msg("error: " + err.Error())
+		return false
+	}
+	if err := os.WriteFile(absPath, []byte(strings.Join(e.buffer, sep)), 0o644); err != nil {
+		e.msg("error: " + err.Error())
+		return false
+	}
+	if absPath != t.filepath {
+		// New name: language and git state may differ.
+		t.syntaxTokens = nil
+		t.inHead = false
+		t.headLines = nil
+		t.gitLineStat = nil
 	}
 	e.filename = path
+	t.filepath = absPath
+	t.savedSeq = t.seq
+	t.lastOp = opNone
 	e.modified = false
 	e.saveCurrentTab()
 	e.msg("saved " + filepath.Base(path))
+	return true
+}
+
+// selectionBounds returns the ordered selection clamped to the buffer.
+func (e *Editor) selectionBounds() (Point, Point) {
+	start, end := e.selection.ordered()
+	clampPt := func(p Point) Point {
+		p.Y = clamp(p.Y, 0, len(e.buffer)-1)
+		p.X = clamp(p.X, 0, e.lineLen(p.Y))
+		return p
+	}
+	return clampPt(start), clampPt(end)
 }
 
 func (e *Editor) selectedText() string {
 	if !e.selection.Active {
 		return ""
 	}
-	start, end := e.selection.Start, e.selection.End
-	if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-		start, end = end, start
-	}
+	start, end := e.selectionBounds()
 	var lines []string
-	for y := start.Y; y <= end.Y && y < len(e.buffer); y++ {
+	for y := start.Y; y <= end.Y; y++ {
 		runes := []rune(e.buffer[y])
 		switch {
 		case y == start.Y && y == end.Y:
@@ -396,21 +477,38 @@ func (e *Editor) selectedText() string {
 	return strings.Join(lines, "\n")
 }
 
+// selectedLineRange returns the lines covered by the selection, or the
+// cursor line. A selection ending at column 0 does not include that line.
+func (e *Editor) selectedLineRange() (int, int) {
+	if !e.selection.Active {
+		return e.cursor.Y, e.cursor.Y
+	}
+	start, end := e.selectionBounds()
+	endY := end.Y
+	if end.X == 0 && endY > start.Y {
+		endY--
+	}
+	return start.Y, endY
+}
+
+// reselectLines selects whole lines startY..endY.
+func (e *Editor) reselectLines(startY, endY int) {
+	e.selection = Selection{
+		Active: true,
+		Start:  Point{X: 0, Y: startY},
+		End:    Point{X: e.lineLen(endY), Y: endY},
+	}
+}
+
 func (e *Editor) deleteSelection() {
 	if !e.selection.Active {
 		return
 	}
-	start, end := e.selection.Start, e.selection.End
-	if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-		start, end = end, start
-	}
-	if start.Y == end.Y {
-		runes := []rune(e.buffer[start.Y])
-		e.buffer[start.Y] = string(append(runes[:start.X], runes[end.X:]...))
-	} else {
-		first := []rune(e.buffer[start.Y])
-		last := []rune(e.buffer[end.Y])
-		e.buffer[start.Y] = string(first[:start.X]) + string(last[end.X:])
+	start, end := e.selectionBounds()
+	first := []rune(e.buffer[start.Y])
+	last := []rune(e.buffer[end.Y])
+	e.buffer[start.Y] = string(first[:start.X]) + string(last[end.X:])
+	if end.Y > start.Y {
 		e.buffer = append(e.buffer[:start.Y+1], e.buffer[end.Y+1:]...)
 	}
 	e.cursor = start
@@ -418,68 +516,135 @@ func (e *Editor) deleteSelection() {
 	e.setModified()
 }
 
+func isBlank(s string) bool {
+	return s != "" && strings.Trim(s, " \t") == ""
+}
+
+func (e *Editor) prevRuneIsSpace() bool {
+	if e.cursor.X == 0 {
+		return true
+	}
+	runes := []rune(e.buffer[e.cursor.Y])
+	if e.cursor.X > len(runes) {
+		return false
+	}
+	r := runes[e.cursor.X-1]
+	return r == ' ' || r == '\t'
+}
+
+// insertText inserts typed text at the cursor, replacing any selection.
+// Newlines auto-indent. Typing is grouped into word-sized undo steps.
 func (e *Editor) insertText(text string) {
+	if e.selection.Active || text == "\n" || (isBlank(text) && !e.prevRuneIsSpace()) {
+		e.breakUndoGroup()
+	}
 	e.saveUndoState(opInsert)
 	e.deleteSelection()
 	for _, ch := range text {
+		runes := []rune(e.buffer[e.cursor.Y])
 		if ch == '\n' {
-			runes := []rune(e.buffer[e.cursor.Y])
 			rest := string(runes[e.cursor.X:])
 			e.buffer[e.cursor.Y] = string(runes[:e.cursor.X])
-			tail := make([]string, len(e.buffer[e.cursor.Y+1:]))
-			copy(tail, e.buffer[e.cursor.Y+1:])
-			e.buffer = append(e.buffer[:e.cursor.Y+1], "")
-			e.buffer = append(e.buffer, tail...)
-			var indent string
+			indent := ""
 			if e.cursor.X > 0 {
 				indent = leadingWhitespace(runes)
 				rest = indent + strings.TrimLeft(rest, " \t")
 			}
+			e.buffer = append(e.buffer, "")
+			copy(e.buffer[e.cursor.Y+2:], e.buffer[e.cursor.Y+1:])
 			e.buffer[e.cursor.Y+1] = rest
 			e.cursor.Y++
-			if e.cursor.X > 0 {
-				e.cursor.X = len([]rune(indent))
-			} else {
-				e.cursor.X = 0
-			}
-		} else {
-			runes := []rune(e.buffer[e.cursor.Y])
-			newLine := make([]rune, 0, len(runes)+1)
-			newLine = append(newLine, runes[:e.cursor.X]...)
-			newLine = append(newLine, ch)
-			newLine = append(newLine, runes[e.cursor.X:]...)
-			e.buffer[e.cursor.Y] = string(newLine)
-			e.cursor.X++
+			e.cursor.X = len([]rune(indent))
+			continue
 		}
+		newLine := make([]rune, 0, len(runes)+1)
+		newLine = append(newLine, runes[:e.cursor.X]...)
+		newLine = append(newLine, ch)
+		newLine = append(newLine, runes[e.cursor.X:]...)
+		e.buffer[e.cursor.Y] = string(newLine)
+		e.cursor.X++
 	}
 	e.setModified()
 }
 
-func writeClipboard(text string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("pbcopy")
-	case "linux":
-		cmd = exec.Command("xclip", "-i", "-selection", "clipboard")
-	default:
+// pasteText inserts text verbatim (no auto-indent) as a single undo step.
+func (e *Editor) pasteText(text string) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if text == "" {
 		return
 	}
+	e.saveUndoState(opNone)
+	e.deleteSelection()
+	lines := strings.Split(text, "\n")
+	runes := []rune(e.buffer[e.cursor.Y])
+	head := string(runes[:e.cursor.X])
+	tail := string(runes[e.cursor.X:])
+	lastLen := len([]rune(lines[len(lines)-1]))
+	if len(lines) == 1 {
+		e.buffer[e.cursor.Y] = head + lines[0] + tail
+		e.cursor.X += lastLen
+	} else {
+		replacement := make([]string, len(lines))
+		copy(replacement, lines)
+		replacement[0] = head + lines[0]
+		replacement[len(lines)-1] = lines[len(lines)-1] + tail
+		newBuf := make([]string, 0, len(e.buffer)+len(lines)-1)
+		newBuf = append(newBuf, e.buffer[:e.cursor.Y]...)
+		newBuf = append(newBuf, replacement...)
+		newBuf = append(newBuf, e.buffer[e.cursor.Y+1:]...)
+		e.buffer = newBuf
+		e.cursor.Y += len(lines) - 1
+		e.cursor.X = lastLen
+	}
+	e.breakUndoGroup()
+	e.setModified()
+}
+
+var (
+	clipOnce          sync.Once
+	clipCopy, clipGet []string
+)
+
+// clipboardCommands picks the system clipboard tools available on this machine.
+func clipboardCommands() ([]string, []string) {
+	clipOnce.Do(func() {
+		has := func(name string) bool {
+			_, err := exec.LookPath(name)
+			return err == nil
+		}
+		switch {
+		case runtime.GOOS == "darwin":
+			clipCopy, clipGet = []string{"pbcopy"}, []string{"pbpaste"}
+		case os.Getenv("WAYLAND_DISPLAY") != "" && has("wl-copy") && has("wl-paste"):
+			clipCopy, clipGet = []string{"wl-copy"}, []string{"wl-paste", "--no-newline"}
+		case has("xclip"):
+			clipCopy = []string{"xclip", "-i", "-selection", "clipboard"}
+			clipGet = []string{"xclip", "-o", "-selection", "clipboard"}
+		case has("xsel"):
+			clipCopy = []string{"xsel", "--clipboard", "--input"}
+			clipGet = []string{"xsel", "--clipboard", "--output"}
+		}
+	})
+	return clipCopy, clipGet
+}
+
+func writeClipboard(text string) {
+	args, _ := clipboardCommands()
+	if args == nil {
+		return
+	}
+	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(text)
 	cmd.Run()
 }
 
 func readClipboard() string {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("pbpaste")
-	case "linux":
-		cmd = exec.Command("xclip", "-o", "-selection", "clipboard")
-	default:
+	_, args := clipboardCommands()
+	if args == nil {
 		return ""
 	}
-	out, err := cmd.Output()
+	out, err := exec.Command(args[0], args[1:]...).Output()
 	if err != nil {
 		return ""
 	}
@@ -495,786 +660,171 @@ func (e *Editor) copySel() {
 }
 
 func (e *Editor) cutSel() {
-	e.saveUndoState(opNone)
-	if t := e.selectedText(); t != "" {
-		e.clipboard = t
-		writeClipboard(t)
-		e.deleteSelection()
-		e.msg("cut")
+	t := e.selectedText()
+	if t == "" {
+		return
 	}
+	e.saveUndoState(opNone)
+	e.clipboard = t
+	writeClipboard(t)
+	e.deleteSelection()
+	e.msg("cut")
 }
 
 func (e *Editor) pasteClip() {
-	e.saveUndoState(opNone)
-	e.deleteSelection()
 	text := readClipboard()
 	if text == "" {
 		text = e.clipboard
 	}
 	if text == "" {
+		e.msg("clipboard is empty")
 		return
 	}
-	lines := strings.Split(text, "\n")
-	if len(lines) == 1 {
-		runes := []rune(e.buffer[e.cursor.Y])
-		newLine := make([]rune, 0, len(runes)+len([]rune(lines[0])))
-		newLine = append(newLine, runes[:e.cursor.X]...)
-		newLine = append(newLine, []rune(lines[0])...)
-		newLine = append(newLine, runes[e.cursor.X:]...)
-		e.buffer[e.cursor.Y] = string(newLine)
-		e.cursor.X += len([]rune(lines[0]))
-	} else {
-		runes := []rune(e.buffer[e.cursor.Y])
-		rest := string(runes[e.cursor.X:])
-		replacement := make([]string, len(lines))
-		replacement[0] = string(runes[:e.cursor.X]) + lines[0]
-		for i := 1; i < len(lines)-1; i++ {
-			replacement[i] = lines[i]
-		}
-		replacement[len(lines)-1] = lines[len(lines)-1] + rest
-		before := e.buffer[:e.cursor.Y]
-		after := e.buffer[e.cursor.Y+1:]
-		newBuf := make([]string, 0, len(before)+len(replacement)+len(after))
-		newBuf = append(newBuf, before...)
-		newBuf = append(newBuf, replacement...)
-		newBuf = append(newBuf, after...)
-		e.buffer = newBuf
-		e.cursor.Y += len(lines) - 1
-		e.cursor.X = len([]rune(lines[len(lines)-1]))
-	}
-	e.setModified()
+	e.pasteText(text)
 	e.msg("pasted")
 }
 
+// commentPrefix returns the line comment prefix for a language, or "" if the
+// language has no line comments.
 func commentPrefix(lang string) string {
 	switch lang {
-	case "go", "c", "cpp", "java", "javascript", "typescript", "jsx",
-		"rust", "swift", "kotlin", "scala", "svelte", "vue", "zig", "ocaml",
-		"dart", "php", "protobuf":
-		return "// "
 	case "python", "ruby", "bash", "r", "yaml", "toml", "makefile",
 		"nix", "fish", "terraform", "dockerfile", "gitignore", "ini",
 		"elixir":
 		return "# "
 	case "sql", "lua":
 		return "-- "
+	case "markdown", "html", "xml", "css", "json":
+		return ""
 	}
 	return "// "
 }
 
-func unindentLine(line *string) bool {
-	if len(*line) > 0 && (*line)[0] == '\t' {
+// unindentLine removes one tab or up to four leading spaces and returns the
+// number of characters removed.
+func unindentLine(line *string) int {
+	if strings.HasPrefix(*line, "\t") {
 		*line = (*line)[1:]
-		return true
+		return 1
 	}
 	spaces := 0
 	for spaces < 4 && spaces < len(*line) && (*line)[spaces] == ' ' {
 		spaces++
 	}
-	if spaces > 0 {
-		*line = (*line)[spaces:]
-		return true
-	}
-	return false
-}
-
-func addComment(line, prefix string) string {
-	trimmed := strings.TrimLeft(line, " \t")
-	leadingWS := line[:len(line)-len(trimmed)]
-	return leadingWS + prefix + trimmed
-}
-
-func uncommentLine(line, prefix string) string {
-	trimmed := strings.TrimLeft(line, " \t")
-	leadingWS := line[:len(line)-len(trimmed)]
-	if strings.HasPrefix(trimmed, prefix) {
-		return leadingWS + trimmed[len(prefix):]
-	}
-	return line
+	*line = (*line)[spaces:]
+	return spaces
 }
 
 func (e *Editor) indentSelection() {
+	startY, endY := e.selectedLineRange()
 	e.saveUndoState(opNone)
-	start, end := e.selection.Start, e.selection.End
-	if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-		start, end = end, start
-	}
-	endY := end.Y
-	if end.X == 0 && endY > start.Y {
-		endY--
-	}
-	for y := start.Y; y <= endY; y++ {
+	for y := startY; y <= endY; y++ {
 		e.buffer[y] = "\t" + e.buffer[y]
 	}
-	if e.cursor.Y >= start.Y && e.cursor.Y <= endY {
+	if e.cursor.Y >= startY && e.cursor.Y <= endY {
 		e.cursor.X++
 	}
-	e.selection.Start.Y = start.Y
-	e.selection.Start.X = 0
-	e.selection.End.Y = endY
-	e.selection.End.X = len([]rune(e.buffer[endY]))
-	e.selection.Active = true
-	e.openFiles[e.activeTab].syntaxTokens = nil
+	e.reselectLines(startY, endY)
 	e.setModified()
 }
 
 func (e *Editor) unindentSelection() {
-	e.saveUndoState(opNone)
-
-	var startY, endY int
-	if e.selection.Active {
-		start, end := e.selection.Start, e.selection.End
-		if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-			start, end = end, start
-		}
-		startY = start.Y
-		endY = end.Y
-		if end.X == 0 && endY > startY {
-			endY--
-		}
-	} else {
-		startY = e.cursor.Y
-		endY = e.cursor.Y
-	}
-
-	anyUnindented := false
+	startY, endY := e.selectedLineRange()
+	canUnindent := false
 	for y := startY; y <= endY; y++ {
-		if unindentLine(&e.buffer[y]) {
-			anyUnindented = true
+		if strings.HasPrefix(e.buffer[y], "\t") || strings.HasPrefix(e.buffer[y], " ") {
+			canUnindent = true
+			break
 		}
 	}
-	if !anyUnindented {
+	if !canUnindent {
 		return
 	}
-
-	if e.cursor.Y >= startY && e.cursor.Y <= endY {
-		e.cursor.X--
-		if e.cursor.X < 0 {
-			e.cursor.X = 0
+	e.saveUndoState(opNone)
+	for y := startY; y <= endY; y++ {
+		n := unindentLine(&e.buffer[y])
+		if y == e.cursor.Y {
+			e.cursor.X = max(0, e.cursor.X-n)
 		}
 	}
-
 	if e.selection.Active {
-		e.selection.Start.Y = startY
-		e.selection.Start.X = 0
-		e.selection.End.Y = endY
-		e.selection.End.X = len([]rune(e.buffer[endY]))
-		e.selection.Active = true
+		e.reselectLines(startY, endY)
 	}
-	e.openFiles[e.activeTab].syntaxTokens = nil
 	e.setModified()
 }
 
 func (e *Editor) toggleComment() {
-	e.saveUndoState(opNone)
-
 	prefix := commentPrefix(langFromExt(e.filename))
 	if prefix == "" {
+		e.msg("no line comments for this file type")
 		return
 	}
+	bare := strings.TrimRight(prefix, " ")
+	startY, endY := e.selectedLineRange()
 
-	var startY, endY int
-	if e.selection.Active {
-		start, end := e.selection.Start, e.selection.End
-		if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-			start, end = end, start
-		}
-		startY = start.Y
-		endY = end.Y
-		if end.X == 0 && endY > startY {
-			endY--
-		}
-	} else {
-		startY = e.cursor.Y
-		endY = e.cursor.Y
-	}
-
-	allCommented := true
+	allCommented, anyCode := true, false
 	for y := startY; y <= endY; y++ {
 		trimmed := strings.TrimLeft(e.buffer[y], " \t")
-		if !strings.HasPrefix(trimmed, prefix) {
+		if trimmed == "" {
+			continue
+		}
+		anyCode = true
+		if !strings.HasPrefix(trimmed, bare) {
 			allCommented = false
 			break
 		}
 	}
+	if !anyCode {
+		return
+	}
 
-	if allCommented {
-		for y := startY; y <= endY; y++ {
-			e.buffer[y] = uncommentLine(e.buffer[y], prefix)
+	e.saveUndoState(opNone)
+	for y := startY; y <= endY; y++ {
+		line := e.buffer[y]
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			continue
 		}
-		if e.cursor.Y >= startY && e.cursor.Y <= endY {
-			e.cursor.X -= len([]rune(prefix))
-			if e.cursor.X < 0 {
-				e.cursor.X = 0
+		ws := line[:len(line)-len(trimmed)]
+		var newLine string
+		if allCommented {
+			rest := trimmed[len(bare):]
+			if bare != prefix && strings.HasPrefix(rest, " ") {
+				rest = rest[1:]
+			}
+			newLine = ws + rest
+		} else {
+			newLine = ws + prefix + trimmed
+		}
+		if y == e.cursor.Y {
+			wsLen := len([]rune(ws))
+			if e.cursor.X > wsLen {
+				delta := len([]rune(newLine)) - len([]rune(line))
+				e.cursor.X = max(wsLen, e.cursor.X+delta)
 			}
 		}
-	} else {
-		for y := startY; y <= endY; y++ {
-			e.buffer[y] = addComment(e.buffer[y], prefix)
-		}
-		if e.cursor.Y >= startY && e.cursor.Y <= endY {
-			e.cursor.X += len([]rune(prefix))
-		}
+		e.buffer[y] = newLine
 	}
-
 	if e.selection.Active {
-		e.selection.Start.Y = startY
-		e.selection.Start.X = 0
-		e.selection.End.Y = endY
-		e.selection.End.X = len([]rune(e.buffer[endY]))
-		e.selection.Active = true
+		e.reselectLines(startY, endY)
 	}
-	e.openFiles[e.activeTab].syntaxTokens = nil
 	e.setModified()
 	e.msg("comment toggled")
 }
 
-func (e *Editor) scanFiles() {
-	e.fuzzyFiles = nil
-	root := e.initialDir
-	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if path == root {
-			return nil
-		}
-		base := d.Name()
-		if base == ".git" && d.IsDir() {
-			return filepath.SkipDir
-		}
-		if e.hideDotfiles && strings.HasPrefix(base, ".") && d.IsDir() {
-			return filepath.SkipDir
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if e.hideDotfiles && strings.HasPrefix(base, ".") {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, path)
-		e.fuzzyFiles = append(e.fuzzyFiles, fuzzyFileInfo{
-			path:  rel,
-			lower: []rune(strings.ToLower(rel)),
-		})
-		return nil
-	})
-	sort.Slice(e.fuzzyFiles, func(i, j int) bool {
-		return e.fuzzyFiles[i].path < e.fuzzyFiles[j].path
-	})
-}
-
-func (e *Editor) scanTextFiles() []string {
-	root := e.initialDir
-	var files []string
-	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if path == root {
-			return nil
-		}
-		base := d.Name()
-		if base == ".git" && d.IsDir() {
-			return filepath.SkipDir
-		}
-		if e.hideDotfiles && strings.HasPrefix(base, ".") && d.IsDir() {
-			return filepath.SkipDir
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if e.hideDotfiles && strings.HasPrefix(base, ".") {
-			return nil
-		}
-		if isDepDir(path) {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(base))
-		if isBinaryExt(ext) {
-			return nil
-		}
-		if isBinaryContent(path) {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, path)
-		files = append(files, rel)
-		return nil
-	})
-	sort.Strings(files)
-	return files
-}
-
-func (e *Editor) searchInFiles(query string) {
-	e.textSearchQuery = query
-	if query == "" {
-		e.textSearchResults = nil
-		e.textSearchIdx = 0
-		e.textSearchOff = 0
-		return
-	}
-
-	root := e.initialDir
-	lower := strings.ToLower(query)
-
-	if e.textSearchCache == nil {
-		e.textSearchCache = make(map[string][]string)
-		e.textSearchFiles = e.scanTextFiles()
-		for _, rel := range e.textSearchFiles {
-			fullPath := filepath.Join(root, rel)
-			data, err := os.ReadFile(fullPath)
-			if err != nil {
-				continue
-			}
-			e.textSearchCache[rel] = strings.Split(string(data), "\n")
-		}
-	}
-
-	const maxResults = 100
-	var results []TextSearchResult
-
-	for _, rel := range e.textSearchFiles {
-		if len(results) >= maxResults {
-			break
-		}
-		lines, ok := e.textSearchCache[rel]
-		if !ok {
-			continue
-		}
-
-		for y, line := range lines {
-			if len(results) >= maxResults {
-				break
-			}
-			lowerLine := strings.ToLower(line)
-			idx := strings.Index(lowerLine, lower)
-			if idx == -1 {
-				continue
-			}
-
-			beforeLines := make([]string, 0, 3)
-			for by := y - 3; by < y; by++ {
-				if by >= 0 {
-					beforeLines = append(beforeLines, lines[by])
-				}
-			}
-			afterLines := make([]string, 0, 3)
-			for ay := y + 1; ay <= y+3 && ay < len(lines); ay++ {
-				afterLines = append(afterLines, lines[ay])
-			}
-
-			results = append(results, TextSearchResult{
-				filePath: rel,
-				lineNum:  y + 1,
-				matchCol: idx,
-				line:     line,
-				before:   beforeLines,
-				after:    afterLines,
-			})
-		}
-	}
-
-	e.textSearchResults = results
-	if e.textSearchIdx >= len(results) {
-		e.textSearchIdx = 0
-	}
-	e.textSearchOff = 0
-}
-
-var depDirs = []string{
-	"/vendor/", "/node_modules/", "/.git/", "/__pycache__/",
-	"/.venv/", "/venv/", "/.tox/", "/env/",
-	"/target/", "/build/", "/dist/", "/.next/",
-	"/bower_components/", "/jspm_packages/", "/.dub/",
-}
-
-func isDepDir(path string) bool {
-	lower := strings.ToLower(path)
-	for _, d := range depDirs {
-		if strings.Contains(lower, d) {
-			return true
-		}
-		trimmed := strings.TrimPrefix(d, "/")
-		if strings.HasPrefix(lower, trimmed) {
-			return true
-		}
-	}
-	return false
-}
-
-var binaryExts = map[string]bool{
-	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".bmp": true, ".ico": true, ".webp": true,
-	".mp3": true, ".wav": true, ".ogg": true, ".flac": true, ".aac": true, ".wma": true,
-	".mp4": true, ".avi": true, ".mkv": true, ".mov": true, ".wmv": true, ".flv": true,
-	".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
-	".zip": true, ".tar": true, ".gz": true, ".bz2": true, ".xz": true, ".7z": true, ".rar": true,
-	".exe": true, ".dll": true, ".so": true, ".dylib": true, ".bin": true, ".o": true, ".a": true, ".lib": true,
-	".db": true, ".sqlite": true, ".sqlite3": true, ".mdb": true,
-	".ttf": true, ".otf": true, ".woff": true, ".woff2": true, ".eot": true,
-	".pyc": true, ".pyo": true, ".class": true, ".jar": true, ".dex": true,
-	".iso": true, ".img": true, ".dmg": true,
-	".wasm": true,
-	".dat": true, ".pkl": true,
-}
-
-func isBinaryExt(ext string) bool {
-	return binaryExts[ext]
-}
-
-func isBinaryContent(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	buf := make([]byte, 8000)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return false
-	}
-	for i := 0; i < n; i++ {
-		if buf[i] == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-type fuzzyFileInfo struct {
-	path  string
-	lower []rune
-}
-
-type TextSearchResult struct {
-	filePath string
-	lineNum  int
-	matchCol int
-	line     string
-	before   []string
-	after    []string
-}
-
-type fuzzyResult struct {
-	path    string
-	score   int
-	matches []int
-	fileIdx int
-}
-
-func fuzzyScoreRunes(q []rune, t []rune, path string) (int, []int, bool) {
-	if len(q) == 0 {
-		return 0, nil, true
-	}
-
-	bestScore := -1
-	var bestMatches []int
-
-	for start := 0; start < len(t); start++ {
-		if t[start] != q[0] {
-			continue
-		}
-		score, match := matchFrom(q, t, start)
-		if score < 0 {
-			continue
-		}
-		score, match = optimizeMatches(q, t, match)
-		if score > bestScore {
-			bestScore = score
-			bestMatches = match
-		}
-	}
-	if bestScore < 0 {
-		return 0, nil, false
-	}
-	depth := 0
-	for _, c := range path {
-		if c == '/' {
-			depth++
-		}
-	}
-	bestScore -= depth * 10
-	if isDepDir(path) {
-		bestScore -= 100
-	}
-	return bestScore, bestMatches, true
-}
-
-func optimizeMatches(q, t []rune, m []int) (int, []int) {
-	improved := true
-	for improved {
-		improved = false
-		for i := len(m) - 1; i >= 0; i-- {
-			qi := i
-			cur := m[i]
-			nextBound := len(t)
-			if i+1 < len(m) {
-				nextBound = m[i+1]
-			}
-			// Look for a later occurrence of q[qi] between cur+1 and nextBound
-			bestShift := -1
-			for try := cur + 1; try < nextBound; try++ {
-				if t[try] == q[qi] {
-					bestShift = try
-					break
-				}
-			}
-			if bestShift < 0 {
-				continue
-			}
-			oldScore := scoreMatches(q, t, m)
-			m[i] = bestShift
-			newScore := scoreMatches(q, t, m)
-			if newScore > oldScore {
-				improved = true
-			} else {
-				m[i] = cur
-			}
-		}
-	}
-	return scoreMatches(q, t, m), m
-}
-
-func scoreMatches(q, t []rune, m []int) int {
-	score := 0
-	prevMatch := -2
-	gap := 0
-	for _, ti := range m {
-		if ti == prevMatch+1 {
-			score += 5
-		} else {
-			score += 1
-		}
-		if prevMatch >= 0 && ti > prevMatch+1 {
-			gap += ti - prevMatch - 1
-		}
-		if ti > 0 && t[ti-1] == '/' {
-			score += 3
-		}
-		prevMatch = ti
-	}
-	return score - gap
-}
-
-func matchFrom(q, t []rune, start int) (int, []int) {
-	qi := 0
-	score := 0
-	prevMatch := -2
-	lastMatch := -1
-	gapPenalty := 0
-	var m []int
-	for ti := start; ti < len(t) && qi < len(q); ti++ {
-		if t[ti] == q[qi] {
-			if ti == prevMatch+1 {
-				score += 5
-			} else {
-				score += 1
-			}
-			if lastMatch >= 0 && ti > lastMatch+1 {
-				gapPenalty += ti - lastMatch - 1
-			}
-			if ti > 0 && t[ti-1] == '/' {
-				score += 3
-			}
-			prevMatch = ti
-			lastMatch = ti
-			m = append(m, ti)
-			qi++
-		}
-	}
-	if qi != len(q) {
-		return -1, nil
-	}
-	score -= gapPenalty
-	return score, m
-}
-
-func (e *Editor) cmdFuzzyFinder() {
-	e.restoreStatusBar()
-	e.scanFiles()
-	e.fuzzyResults = make([]fuzzyResult, len(e.fuzzyFiles))
-	for i, f := range e.fuzzyFiles {
-		e.fuzzyResults[i] = fuzzyResult{path: f.path, fileIdx: i}
-	}
-	e.fuzzyIdx = 0
-	e.fuzzyOff = 0
-	e.fuzzyQuery = ""
-	e.showFuzzy = true
-	e.mode = "editor"
-	e.app.SetFocus(e.editorBox)
-	if len(e.fuzzyFiles) == 0 {
-		e.msg("fuzzy: no files found")
-	} else {
-		names := ""
-		for i := 0; i < len(e.fuzzyFiles) && i < 3; i++ {
-			if i > 0 {
-				names += " "
-			}
-			names += e.fuzzyFiles[i].path
-		}
-		e.msg("fuzzy: " + strconv.Itoa(len(e.fuzzyFiles)) + " files (" + names + ")")
-	}
-}
-
-func (e *Editor) fuzzyCancel() {
-	e.showFuzzy = false
-	e.fuzzyResults = nil
-	e.fuzzyFiles = nil
-	e.fuzzyQuery = ""
-	e.fuzzyPrevQuery = ""
-	e.fuzzyPrevCandidates = nil
-	e.msg("")
-}
-
-func (e *Editor) updateFuzzy(query string) {
-	if query == "" {
-		e.fuzzyResults = make([]fuzzyResult, len(e.fuzzyFiles))
-		for i, f := range e.fuzzyFiles {
-			e.fuzzyResults[i] = fuzzyResult{path: f.path, fileIdx: i}
-		}
-		e.fuzzyIdx = 0
-		e.fuzzyOff = 0
-		e.fuzzyPrevQuery = ""
-		e.fuzzyPrevCandidates = nil
-		e.msg("fuzzy: " + strconv.Itoa(len(e.fuzzyFiles)) + " files")
-		return
-	}
-
-	isExtending := strings.HasPrefix(query, e.fuzzyPrevQuery) && e.fuzzyPrevQuery != ""
-	e.fuzzyPrevQuery = query
-
-	const maxResults = 200
-	q := []rune(strings.ToLower(query))
-	var results []fuzzyResult
-	minScore := -1
-
-	tryAdd := func(idx int) bool {
-		fi := e.fuzzyFiles[idx]
-		s, m, ok := fuzzyScoreRunes(q, fi.lower, fi.path)
-		if !ok {
-			return false
-		}
-		if !(len(results) >= maxResults && s < minScore) {
-			pos := sort.Search(len(results), func(i int) bool {
-				if results[i].score != s {
-					return results[i].score < s
-				}
-				return results[i].path >= fi.path
-			})
-			n := len(results)
-			results = append(results, fuzzyResult{})
-			if pos < n {
-				copy(results[pos+1:], results[pos:n])
-			}
-			results[pos] = fuzzyResult{path: fi.path, score: s, matches: m, fileIdx: idx}
-			if len(results) > maxResults {
-				results = results[:maxResults]
-			}
-			if len(results) >= maxResults {
-				minScore = results[maxResults-1].score
-			}
-		}
-		return true
-	}
-
-	if isExtending && len(e.fuzzyPrevCandidates) > 0 && len(e.fuzzyPrevCandidates) < 3000 {
-		matched := make([]int, 0, len(e.fuzzyPrevCandidates))
-		for _, idx := range e.fuzzyPrevCandidates {
-			if tryAdd(idx) {
-				matched = append(matched, idx)
-			}
-		}
-		e.fuzzyPrevCandidates = matched
-	} else {
-		matched := make([]int, 0, len(e.fuzzyFiles))
-		for idx := range e.fuzzyFiles {
-			if tryAdd(idx) {
-				matched = append(matched, idx)
-			}
-		}
-		e.fuzzyPrevCandidates = matched
-	}
-
-	e.fuzzyResults = results
-	if e.fuzzyIdx >= len(e.fuzzyResults) {
-		e.fuzzyIdx = 0
-	}
-	e.fuzzyOff = 0
-	e.msg("fuzzy: " + strconv.Itoa(len(e.fuzzyResults)) + " matches for \"" + query + "\"")
-}
-
-func (e *Editor) fuzzyOpen() {
-	if len(e.fuzzyResults) == 0 {
-		e.msg("fuzzy: no matches to open")
-		return
-	}
-	path := filepath.Join(e.initialDir, e.fuzzyResults[e.fuzzyIdx].path)
-	e.fuzzyCancel()
-	e.mode = "editor"
-	e.app.SetFocus(e.editorBox)
-	e.loadFile(path)	
-}
-
-func (e *Editor) fuzzyUp() {
-	if e.fuzzyIdx > 0 {
-		e.fuzzyIdx--
-	}
-	if e.fuzzyIdx < e.fuzzyOff {
-		e.fuzzyOff = e.fuzzyIdx
-	}
-}
-
-func (e *Editor) fuzzyDown() {
-	if e.fuzzyIdx < len(e.fuzzyResults)-1 {
-		e.fuzzyIdx++
-	}
-	maxResults := 12
-	if e.fuzzyIdx >= e.fuzzyOff+maxResults {
-		e.fuzzyOff = e.fuzzyIdx - maxResults + 1
-	}
-}
-
-func (e *Editor) fuzzyPgUp() {
-	maxResults := 12
-	e.fuzzyIdx -= maxResults
-	if e.fuzzyIdx < 0 {
-		e.fuzzyIdx = 0
-	}
-	e.fuzzyOff = e.fuzzyIdx
-}
-
-func (e *Editor) fuzzyPgDn() {
-	maxResults := 12
-	last := len(e.fuzzyResults) - 1
-	e.fuzzyIdx += maxResults
-	if e.fuzzyIdx > last {
-		e.fuzzyIdx = last
-	}
-	if e.fuzzyIdx >= e.fuzzyOff+maxResults {
-		e.fuzzyOff = e.fuzzyIdx - maxResults + 1
-	}
-}
-
-func (e *Editor) fuzzyHome() {
-	e.fuzzyIdx = 0
-	e.fuzzyOff = 0
-}
-
-func (e *Editor) fuzzyEnd() {
-	e.fuzzyIdx = len(e.fuzzyResults) - 1
-	maxResults := 12
-	if e.fuzzyIdx >= e.fuzzyOff+maxResults {
-		e.fuzzyOff = e.fuzzyIdx - maxResults + 1
-	}
-}
-
 func leadingWhitespace(runes []rune) string {
-	var ws []rune
-	for _, r := range runes {
-		if r == ' ' || r == '\t' {
-			ws = append(ws, r)
-		} else {
-			break
-		}
+	n := 0
+	for n < len(runes) && (runes[n] == ' ' || runes[n] == '\t') {
+		n++
 	}
-	return string(ws)
+	return string(runes[:n])
+}
+
+// isBinaryData reports whether data looks binary (contains a NUL byte in the
+// first 8000 bytes).
+func isBinaryData(data []byte) bool {
+	if len(data) > 8000 {
+		data = data[:8000]
+	}
+	return bytes.IndexByte(data, 0) >= 0
 }

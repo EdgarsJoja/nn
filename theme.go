@@ -4,7 +4,7 @@ import "github.com/gdamore/tcell/v2"
 
 type Theme struct {
 	Name, Base, Mantle, Surface0, Surface1, Surface2, Text, Subtext0, Blue, Green, Overlay0 string
-	Keyword, String, Comment, TypeName, Number, Operator, Function, Red                      string
+	Keyword, String, Comment, TypeName, Number, Operator, Function, Red                     string
 }
 
 var themes = []Theme{
@@ -28,10 +28,10 @@ var themes = []Theme{
 }
 
 var (
-	colBase, colMantle, colSurface0, colSurface1             tcell.Color
-	colSurface2, colText, colSubtext0, colBlue, colGreen     tcell.Color
-	colOverlay0, colKeyword, colString, colComment, colType  tcell.Color
-	colNumber, colOperator, colFunction, colRed              tcell.Color
+	colBase, colMantle, colSurface0, colSurface1            tcell.Color
+	colSurface2, colText, colSubtext0, colBlue, colGreen    tcell.Color
+	colOverlay0, colKeyword, colString, colComment, colType tcell.Color
+	colNumber, colOperator, colFunction, colRed             tcell.Color
 )
 
 func applyTheme(t Theme) {
@@ -53,15 +53,4 @@ func applyTheme(t Theme) {
 	colOperator = tcell.GetColor(t.Operator)
 	colFunction = tcell.GetColor(t.Function)
 	colRed = tcell.GetColor(t.Red)
-}
-
-func (e *Editor) cycleTheme() {
-	e.themeIdx = (e.themeIdx + 1) % len(themes)
-	applyTheme(themes[e.themeIdx])
-	e.editorBox.SetBackgroundColor(colBase)
-	e.sidebar.SetBackgroundColor(colMantle)
-	e.statusBox.SetBackgroundColor(colSurface1)
-	e.inputField.SetFieldBackgroundColor(colSurface0)
-	e.msg("theme: " + themes[e.themeIdx].Name)
-	e.saveSettings()
 }

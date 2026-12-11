@@ -3,23 +3,29 @@ package main
 import (
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/gdamore/tcell/v2"
 )
 
+// syntaxToken marks where a token starts; it colors runes up to the next one.
 type syntaxToken struct {
-	Type  chroma.TokenType
-	Value string
-	Line  int
-	Col   int
+	Type chroma.TokenType
+	Line int
+	Col  int
 }
+
+const (
+	reparseDelay  = 150 * time.Millisecond
+	maxHighlightB = 1024 * 1024
+)
 
 func langFromExt(name string) string {
 	base := strings.ToLower(filepath.Base(name))
 	switch base {
-	case "makefile":
+	case "makefile", "gnumakefile":
 		return "makefile"
 	case "dockerfile":
 		return "dockerfile"
@@ -88,7 +94,7 @@ func langFromExt(name string) string {
 		return "scala"
 	case ".ex", ".exs":
 		return "elixir"
-	case ".r", ".R":
+	case ".r":
 		return "r"
 	case ".svelte":
 		return "svelte"
@@ -160,78 +166,81 @@ func tokenTypeColor(tt chroma.TokenType) tcell.Color {
 	return colText
 }
 
+// scheduleReparse re-tokenizes the active buffer and recomputes git line
+// stats once typing pauses. Until then the previous tokens are used.
+func (e *Editor) scheduleReparse() {
+	if e.reparseTimer != nil {
+		e.reparseTimer.Stop()
+	}
+	e.reparseTimer = time.AfterFunc(reparseDelay, func() {
+		e.app.QueueUpdateDraw(e.reparse)
+	})
+}
+
+func (e *Editor) reparse() {
+	if e.activeFile().tokensDirty {
+		e.tokenizeBuffer()
+	}
+	e.updateGitLineStat()
+}
+
 func (e *Editor) tokenizeBuffer() {
-	tab := e.openFiles[e.activeTab]
-	if tab.syntaxTokens != nil && e.tokenizeDebounce == 0 {
-		return
-	}
-	if e.tokenizeDebounce > 0 {
-		e.tokenizeDebounce--
-		if tab.syntaxTokens != nil {
-			return
-		}
-	}
-	lang := langFromExt(tab.filename)
+	tab := e.activeFile()
+	tab.tokensDirty = false
+	tab.syntaxTokens = tokenize(tab.filename, e.buffer)
+}
+
+// tokenize returns the syntax tokens for buf, or an empty (non-nil) slice if
+// the file type is unknown or the file is too large to highlight.
+func tokenize(filename string, buf []string) []syntaxToken {
+	none := []syntaxToken{}
+	lang := langFromExt(filename)
 	if lang == "" {
-		tab.syntaxTokens = []syntaxToken{}
-		return
+		return none
 	}
 	lexer := lexers.Get(lang)
 	if lexer == nil {
-		tab.syntaxTokens = []syntaxToken{}
-		return
+		return none
 	}
-
-	text := strings.Join(e.buffer, "\n")
-	if len(text) > 1024*1024 {
-		tab.syntaxTokens = []syntaxToken{}
-		return
+	size := 0
+	for _, l := range buf {
+		size += len(l) + 1
 	}
-
-	iterator, err := lexer.Tokenise(nil, text)
+	if size > maxHighlightB {
+		return none
+	}
+	iterator, err := lexer.Tokenise(nil, strings.Join(buf, "\n"))
 	if err != nil {
-		tab.syntaxTokens = nil
-		return
+		return none
 	}
 
-	all := iterator.Tokens()
-	var tokens []syntaxToken
-	line := 0
-	col := 0
-	for _, t := range all {
+	tokens := none
+	line, col := 0, 0
+	for _, t := range iterator.Tokens() {
 		if t.Type == chroma.EOFType {
 			continue
 		}
-		skipRecord := t.Type == chroma.Text && strings.TrimSpace(t.Value) == ""
-		firstInToken := true
+		record := !(t.Type == chroma.Text && strings.TrimSpace(t.Value) == "")
+		first := true
 		for _, ch := range t.Value {
 			if ch == '\n' {
 				line++
 				col = 0
-				firstInToken = true
-			} else {
-				if firstInToken && !skipRecord {
-					tokens = append(tokens, syntaxToken{
-						Type:  t.Type,
-						Value: string(ch),
-						Line:  line,
-						Col:   col,
-					})
-					firstInToken = false
-				}
-				col++
+				first = true
+				continue
 			}
+			if first && record {
+				tokens = append(tokens, syntaxToken{Type: t.Type, Line: line, Col: col})
+				first = false
+			}
+			col++
 		}
 	}
-	tab.syntaxTokens = tokens
+	return tokens
 }
 
-func (e *Editor) tokenColorAt(line, col int) tcell.Color {
-	tab := e.openFiles[e.activeTab]
-	if len(tab.syntaxTokens) == 0 {
-		return colText
-	}
-
+// tokenColorAt returns the color for the rune at (line, col).
+func (e *Editor) tokenColorAt(tab *FileTab, line, col int) tcell.Color {
 	toks := tab.syntaxTokens
 	lo, hi := 0, len(toks)-1
 	var result *syntaxToken

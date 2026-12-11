@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,36 +12,81 @@ import (
 type gitInfo struct {
 	root   string
 	branch string
-	status map[string]*git.FileStatus
-	dir    string
+	status git.Status
 	repo   *git.Repository
-	wt     *git.Worktree
 }
 
 type editOp struct {
-	op          byte   // '=', '-', '+'
-	aLine, bLine int   // line index in headLines / buffer
+	op           byte // '=', '-', '+'
+	aLine, bLine int  // line index in headLines / buffer
 }
 
 type diffLine struct {
-	op     byte   // ' ', '+', '-'
-	text   string
-	oldNum int    // 1-indexed line in HEAD, 0 for added lines
-	newNum int    // 1-indexed line in buffer, 0 for deleted
-	hunkIdx int   // index into diffHunks
+	op      byte // ' ', '+', '-'
+	text    string
+	oldNum  int // 1-indexed line in HEAD, 0 for added lines
+	newNum  int // 1-indexed line in buffer, 0 for deleted
+	hunkIdx int // index into diffHunks
 }
 
 type diffHunk struct {
-	oldStart, oldEnd int   // 0-indexed range in headLines
-	newStart, newEnd int   // 0-indexed range in buffer
-	lines []diffLine
+	oldStart, oldEnd int // 0-indexed range in headLines
+	newStart, newEnd int // 0-indexed range in buffer
+	lines            []diffLine
 }
 
+// maxDiffD bounds the edit distance the Myers search explores. Beyond it the
+// remaining region is reported as fully replaced.
+const maxDiffD = 1000
+
+// myersDiff returns the edit script turning a into b. Common prefix and
+// suffix are matched directly, so a small edit in a large file is cheap.
 func myersDiff(a, b []string) []editOp {
+	pre := 0
+	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
+		suf++
+	}
+
+	ops := make([]editOp, 0, max(len(a), len(b)))
+	for i := 0; i < pre; i++ {
+		ops = append(ops, editOp{op: '=', aLine: i, bLine: i})
+	}
+	for _, op := range myersCore(a[pre:len(a)-suf], b[pre:len(b)-suf]) {
+		op.aLine += pre
+		op.bLine += pre
+		ops = append(ops, op)
+	}
+	for i := 0; i < suf; i++ {
+		ops = append(ops, editOp{op: '=', aLine: len(a) - suf + i, bLine: len(b) - suf + i})
+	}
+	return ops
+}
+
+// replaceAll is the edit script that deletes all of a and inserts all of b.
+func replaceAll(n, m int) []editOp {
+	ops := make([]editOp, 0, n+m)
+	for i := 0; i < n; i++ {
+		ops = append(ops, editOp{op: '-', aLine: i})
+	}
+	for j := 0; j < m; j++ {
+		ops = append(ops, editOp{op: '+', bLine: j})
+	}
+	return ops
+}
+
+func myersCore(a, b []string) []editOp {
 	n, m := len(a), len(b)
-	maxD := n + m
-	offset := maxD
-	v := make([]int, 2*maxD+1)
+	if n == 0 || m == 0 {
+		return replaceAll(n, m)
+	}
+	maxD := min(n+m, maxDiffD)
+	offset := maxD + 1
+	v := make([]int, 2*offset+1)
+	// trace[d] holds v[-d..d] after step d.
 	var trace [][]int
 
 	for d := 0; d <= maxD; d++ {
@@ -60,36 +104,31 @@ func myersDiff(a, b []string) []editOp {
 			}
 			v[k+offset] = x
 			if x >= n && y >= m {
-				vv := make([]int, len(v))
-				copy(vv, v)
-				trace = append(trace, vv)
-				return myersBacktrack(a, b, trace, offset, n, m)
+				trace = append(trace, append([]int(nil), v[offset-d:offset+d+1]...))
+				return myersBacktrack(trace, n, m)
 			}
 		}
-		vv := make([]int, len(v))
-		copy(vv, v)
-		trace = append(trace, vv)
+		trace = append(trace, append([]int(nil), v[offset-d:offset+d+1]...))
 	}
-	return nil
+	return replaceAll(n, m)
 }
 
-func myersBacktrack(a, b []string, trace [][]int, offset, n, m int) []editOp {
+func myersBacktrack(trace [][]int, n, m int) []editOp {
 	var ops []editOp
 	x, y := n, m
+	at := func(d, k int) int { return trace[d][k+d] }
 
 	for d := len(trace) - 1; d >= 1; d-- {
 		k := x - y
-		prevV := trace[d-1]
 		var prevK int
-		var wasDeletion bool
-		if k == -d || (k != d && prevV[k-1+offset] < prevV[k+1+offset]) {
+		deletion := false
+		if k == -d || (k != d && at(d-1, k-1) < at(d-1, k+1)) {
 			prevK = k + 1
-			wasDeletion = false
 		} else {
 			prevK = k - 1
-			wasDeletion = true
+			deletion = true
 		}
-		prevX := prevV[prevK+offset]
+		prevX := at(d-1, prevK)
 		prevY := prevX - prevK
 
 		for x > prevX && y > prevY {
@@ -97,7 +136,7 @@ func myersBacktrack(a, b []string, trace [][]int, offset, n, m int) []editOp {
 			y--
 			ops = append(ops, editOp{op: '=', aLine: x, bLine: y})
 		}
-		if wasDeletion {
+		if deletion {
 			x--
 			ops = append(ops, editOp{op: '-', aLine: x})
 		} else {
@@ -105,7 +144,6 @@ func myersBacktrack(a, b []string, trace [][]int, offset, n, m int) []editOp {
 			ops = append(ops, editOp{op: '+', bLine: y})
 		}
 	}
-
 	for x > 0 && y > 0 {
 		x--
 		y--
@@ -118,28 +156,32 @@ func myersBacktrack(a, b []string, trace [][]int, offset, n, m int) []editOp {
 	return ops
 }
 
-func computeDiff(headContent string, buffer []string) []diffHunk {
-	headLines := strings.Split(headContent, "\n")
-	if len(headLines) == 1 && headLines[0] == "" {
-		headLines = nil
-	}
-	buf := buffer
-	if len(buf) > 0 && buf[len(buf)-1] == "" && len(headLines) > 0 && headLines[len(headLines)-1] != "" {
-		buf = buf[:len(buf)-1]
-	}
-
-	ops := myersDiff(headLines, buf)
-	if len(ops) == 0 {
+// splitHead splits HEAD file content into lines, normalizing CRLF.
+func splitHead(content string) []string {
+	if content == "" {
 		return nil
 	}
+	return strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+}
 
-	headLine := 0
-	bufLine := 0
+// diffBuffer drops the buffer's trailing empty line when HEAD has no
+// trailing newline, so a final newline alone is not reported as a change.
+func diffBuffer(headLines, buffer []string) []string {
+	if len(buffer) > 0 && buffer[len(buffer)-1] == "" && len(headLines) > 0 && headLines[len(headLines)-1] != "" {
+		return buffer[:len(buffer)-1]
+	}
+	return buffer
+}
+
+func computeDiff(headLines, buffer []string) []diffHunk {
+	buf := diffBuffer(headLines, buffer)
+	ops := myersDiff(headLines, buf)
+
+	const contextLines = 2
+	headLine, bufLine := 0, 0
 	var hunks []diffHunk
-	hunkIdx := 0
 
-	i := 0
-	for i < len(ops) {
+	for i := 0; i < len(ops); {
 		if ops[i].op == '=' {
 			headLine++
 			bufLine++
@@ -147,370 +189,255 @@ func computeDiff(headContent string, buffer []string) []diffHunk {
 			continue
 		}
 
-		hunk := diffHunk{
-			oldStart: headLine,
-			newStart: bufLine,
-		}
-
-		const contextLines = 2
+		hunkIdx := len(hunks)
+		var hunk diffHunk
 		ctxBefore := 0
 		for ctxBefore < contextLines && i-ctxBefore-1 >= 0 && ops[i-ctxBefore-1].op == '=' {
 			ctxBefore++
 		}
 		for c := ctxBefore; c > 0; c-- {
 			op := ops[i-c]
-			hunk.lines = append(hunk.lines, diffLine{
-				op:      ' ',
-				text:    headLines[op.aLine],
-				oldNum:  op.aLine + 1,
-				newNum:  op.bLine + 1,
-				hunkIdx: hunkIdx,
-			})
+			hunk.lines = append(hunk.lines, diffLine{op: ' ', text: headLines[op.aLine], oldNum: op.aLine + 1, newNum: op.bLine + 1, hunkIdx: hunkIdx})
 		}
 		hunk.oldStart = headLine - ctxBefore
 		hunk.newStart = bufLine - ctxBefore
 
-		for i < len(ops) && ops[i].op != '=' {
+		for ; i < len(ops) && ops[i].op != '='; i++ {
 			op := ops[i]
-			switch op.op {
-			case '-':
-				hunk.lines = append(hunk.lines, diffLine{
-					op:      '-',
-					text:    headLines[op.aLine],
-					oldNum:  op.aLine + 1,
-					newNum:  0,
-					hunkIdx: hunkIdx,
-				})
+			if op.op == '-' {
+				hunk.lines = append(hunk.lines, diffLine{op: '-', text: headLines[op.aLine], oldNum: op.aLine + 1, hunkIdx: hunkIdx})
 				headLine++
-			case '+':
-				hunk.lines = append(hunk.lines, diffLine{
-					op:      '+',
-					text:    buf[op.bLine],
-					oldNum:  0,
-					newNum:  op.bLine + 1,
-					hunkIdx: hunkIdx,
-				})
+			} else {
+				hunk.lines = append(hunk.lines, diffLine{op: '+', text: buf[op.bLine], newNum: op.bLine + 1, hunkIdx: hunkIdx})
 				bufLine++
 			}
-			i++
 		}
 
 		ctxAfter := 0
 		for ctxAfter < contextLines && i+ctxAfter < len(ops) && ops[i+ctxAfter].op == '=' {
+			op := ops[i+ctxAfter]
+			hunk.lines = append(hunk.lines, diffLine{op: ' ', text: headLines[op.aLine], oldNum: op.aLine + 1, newNum: op.bLine + 1, hunkIdx: hunkIdx})
 			ctxAfter++
 		}
-		for c := 0; c < ctxAfter; c++ {
-			op := ops[i+c]
-			hunk.lines = append(hunk.lines, diffLine{
-				op:      ' ',
-				text:    headLines[op.aLine],
-				oldNum:  op.aLine + 1,
-				newNum:  op.bLine + 1,
-				hunkIdx: hunkIdx,
-			})
-			headLine++
-			bufLine++
-		}
-
-		hunk.oldEnd = headLine - ctxAfter
-		hunk.newEnd = bufLine - ctxAfter
-		hunks = append(hunks, hunk)
-		hunkIdx++
+		hunk.oldEnd = headLine
+		hunk.newEnd = bufLine
+		headLine += ctxAfter
+		bufLine += ctxAfter
 		i += ctxAfter
+		hunks = append(hunks, hunk)
 	}
-
 	return hunks
 }
 
-func computeLineStat(headContent string, buffer []string) []byte {
-	headLines := strings.Split(headContent, "\n")
-	if len(headLines) == 1 && headLines[0] == "" {
-		headLines = nil
-	}
-
-	buf := buffer
-	if len(buf) > 0 && buf[len(buf)-1] == "" && len(headLines) > 0 && headLines[len(headLines)-1] != "" {
-		buf = buf[:len(buf)-1]
-	}
-
+// computeLineStat marks each buffer line: ' ' unchanged, '+' added, '~' changed.
+func computeLineStat(headLines, buffer []string) []byte {
+	buf := diffBuffer(headLines, buffer)
 	stat := make([]byte, len(buf))
 	for i := range stat {
 		stat[i] = '+'
 	}
-
 	ops := myersDiff(headLines, buf)
-
-	for _, op := range ops {
-		if op.op == '=' {
-			stat[op.bLine] = ' '
-		}
-	}
-
-	i := 0
-	for i < len(ops) {
+	for i := 0; i < len(ops); {
 		if ops[i].op == '=' {
+			stat[ops[i].bLine] = ' '
 			i++
 			continue
 		}
-		hasDelete := false
-		j := i
-		for j < len(ops) && ops[j].op != '=' {
-			if ops[j].op == '-' {
-				hasDelete = true
-			}
-			j++
+		j, hasDelete := i, false
+		for ; j < len(ops) && ops[j].op != '='; j++ {
+			hasDelete = hasDelete || ops[j].op == '-'
 		}
-		for k := i; k < j; k++ {
-			if ops[k].op == '+' {
-				if hasDelete {
+		if hasDelete {
+			for k := i; k < j; k++ {
+				if ops[k].op == '+' {
 					stat[ops[k].bLine] = '~'
 				}
 			}
 		}
 		i = j
 	}
-
 	return stat
 }
 
-func (e *Editor) refreshGit() {
-	tab := e.activeFile()
-
-	filePath := ""
-	if tab != nil {
-		filePath = tab.filepath
-		if filePath == "" {
-			filePath = tab.filename
+// gitDirForActive returns the directory used to locate the repository.
+func (e *Editor) gitDirForActive() string {
+	if p := e.activeFile().path(); p != "" {
+		if abs, err := filepath.Abs(p); err == nil {
+			return filepath.Dir(abs)
 		}
 	}
+	return e.sidebarDir
+}
 
-	var dir string
-	if filePath != "" {
-		absPath, err := filepath.Abs(filePath)
-		if err != nil {
-			return
-		}
-		dir = filepath.Dir(absPath)
-	} else {
-		absDir, err := filepath.Abs(e.sidebarDir)
-		if err != nil {
-			return
-		}
-		dir = absDir
-	}
-
+func loadGitInfo(dir string) *gitInfo {
 	repo, err := git.PlainOpenWithOptions(dir, &git.PlainOpenOptions{DetectDotGit: true})
 	if err != nil {
-		e.git = nil
-		return
+		return nil
 	}
-
 	ref, err := repo.Head()
 	if err != nil {
-		e.git = nil
-		return
+		return nil
 	}
-
 	wt, err := repo.Worktree()
 	if err != nil {
-		e.git = nil
-		return
+		return nil
 	}
-
 	status, err := wt.Status()
 	if err != nil {
-		e.git = nil
-		return
+		return nil
 	}
-
-	e.git = &gitInfo{
+	return &gitInfo{
 		root:   wt.Filesystem.Root(),
 		branch: ref.Name().Short(),
 		status: status,
-		dir:    dir,
 		repo:   repo,
-		wt:     wt,
 	}
-
-	e.updateGitFileInfo()
 }
 
+// refreshGit reloads repository status in the background (worktree status
+// can take a while in large repositories) and then updates the active tab.
+func (e *Editor) refreshGit() {
+	if e.gitBusy {
+		e.gitPending = true
+		return
+	}
+	e.gitBusy = true
+	dir := e.gitDirForActive()
+	go func() {
+		info := loadGitInfo(dir)
+		e.app.QueueUpdateDraw(func() {
+			e.gitBusy = false
+			e.git = info
+			e.updateGitFileInfo()
+			if e.gitPending {
+				e.gitPending = false
+				e.refreshGit()
+			}
+		})
+	}()
+}
+
+// refreshGitTab updates git info for the active tab, reloading the
+// repository only if the file lies outside the current one.
 func (e *Editor) refreshGitTab() {
-	tab := e.activeFile()
-
-	filePath := ""
-	if tab != nil {
-		filePath = tab.filepath
-		if filePath == "" {
-			filePath = tab.filename
-		}
-	}
-
-	var dir string
-	if filePath != "" {
-		absPath, err := filepath.Abs(filePath)
-		if err != nil {
-			return
-		}
-		dir = filepath.Dir(absPath)
-	} else {
-		absDir, err := filepath.Abs(e.sidebarDir)
-		if err != nil {
-			return
-		}
-		dir = absDir
-	}
-
-	if e.git != nil && e.git.repo != nil && e.git.dir == dir {
+	dir := e.gitDirForActive()
+	if e.git != nil && isWithin(e.git.root, dir) {
 		e.updateGitFileInfo()
 		return
 	}
-
 	e.refreshGit()
 }
 
+func isWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// gitRel returns path relative to the repository root, slash-separated.
+func (e *Editor) gitRel(path string) (string, bool) {
+	if e.git == nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(e.git.root, abs)
+	if err != nil {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// updateGitFileInfo loads the active file's HEAD version and line stats.
 func (e *Editor) updateGitFileInfo() {
 	tab := e.activeFile()
-	if tab == nil || e.git == nil || e.git.repo == nil {
+	tab.inHead = false
+	tab.headLines = nil
+	tab.gitLineStat = nil
+	if e.git == nil || tab.path() == "" {
 		return
 	}
-
-	filePath := tab.filepath
-	if filePath == "" {
-		filePath = tab.filename
-	}
-	if filePath == "" {
+	relPath, ok := e.gitRel(tab.path())
+	if !ok || !isWithin(e.git.root, filepath.Join(e.git.root, relPath)) {
 		return
 	}
-
-	absPath, err := filepath.Abs(filePath)
-	if err != nil {
-		return
-	}
-
-	relPath, err := filepath.Rel(e.git.root, absPath)
-	if err != nil {
-		return
-	}
-	relPath = filepath.ToSlash(relPath)
-
 	ref, err := e.git.repo.Head()
 	if err != nil {
 		return
 	}
 	e.git.branch = ref.Name().Short()
 
-	commit, err := e.git.repo.CommitObject(ref.Hash())
-	if err != nil {
-		return
-	}
-	tree, err := commit.Tree()
-	if err != nil {
-		return
-	}
-
-	blob, err := tree.File(relPath)
-	if err != nil {
-		_, inStatus := e.git.status[relPath]
-		if !inStatus {
-			tab.gitLineStat = nil
-			tab.headContent = ""
-			return
+	content, found := "", false
+	if commit, err := e.git.repo.CommitObject(ref.Hash()); err == nil {
+		if tree, err := commit.Tree(); err == nil {
+			if blob, err := tree.File(relPath); err == nil {
+				if c, err := blob.Contents(); err == nil {
+					content, found = c, true
+				}
+			}
 		}
-		tab.gitLineStat = computeLineStat("", e.buffer)
-		tab.headContent = ""
-		return
 	}
-	content, err := blob.Contents()
-	if err != nil {
-		_, inStatus := e.git.status[relPath]
-		if !inStatus {
-			tab.gitLineStat = nil
-			tab.headContent = ""
-			return
+	if !found {
+		if _, inStatus := e.git.status[relPath]; inStatus {
+			// Untracked or newly added: every line is new.
+			tab.gitLineStat = computeLineStat(nil, e.buffer)
 		}
-		tab.gitLineStat = computeLineStat("", e.buffer)
-		tab.headContent = ""
 		return
 	}
-
-	tab.headContent = content
-	tab.gitLineStat = computeLineStat(content, e.buffer)
+	tab.inHead = true
+	tab.headLines = splitHead(content)
+	tab.gitLineStat = computeLineStat(tab.headLines, e.buffer)
 }
 
 func (e *Editor) updateGitLineStat() {
 	tab := e.activeFile()
-	if tab == nil || e.git == nil || e.git.repo == nil {
+	if e.git == nil || (!tab.inHead && tab.gitLineStat == nil) {
 		return
 	}
-	if tab.headContent == "" && tab.gitLineStat == nil {
-		return
-	}
-	tab.gitLineStat = computeLineStat(tab.headContent, e.buffer)
+	tab.gitLineStat = computeLineStat(tab.headLines, e.buffer)
 }
 
-func (e *Editor) sidebarGitColor(name string) (tcell.Color, bool) {
+// activeGitState returns the active file's repository-relative path and
+// whether its buffer differs from HEAD. Computed once per sidebar draw.
+func (e *Editor) activeGitState() (string, bool) {
+	tab := e.activeFile()
+	if e.git == nil || tab.path() == "" {
+		return "", false
+	}
+	rel, ok := e.gitRel(tab.path())
+	if !ok {
+		return "", false
+	}
+	for _, st := range tab.gitLineStat {
+		if st != ' ' {
+			return rel, true
+		}
+	}
+	return rel, false
+}
+
+func (e *Editor) sidebarGitColor(name, activeRel string, activeDirty bool) (tcell.Color, bool) {
 	if e.git == nil || e.git.status == nil {
 		return 0, false
 	}
-	fullPath := filepath.Join(e.sidebarDir, name)
-	absPath, err := filepath.Abs(fullPath)
-	if err != nil {
-		return 0, false
-	}
-	rel, err := filepath.Rel(e.git.root, absPath)
+	rel, err := filepath.Rel(e.git.root, filepath.Join(e.sidebarDir, name))
 	if err != nil {
 		return 0, false
 	}
 	rel = filepath.ToSlash(rel)
 
 	s, ok := e.git.status[rel]
-	if !ok {
-		// File not in git status — could be gitignored but still have local changes
-		if _, err := os.Stat(fullPath); err == nil && e.activeTab < len(e.openFiles) && len(e.openFiles[e.activeTab].gitLineStat) > 0 {
-			tabPath := e.openFiles[e.activeTab].filepath
-			if tabPath == "" {
-				tabPath = e.openFiles[e.activeTab].filename
-			}
-			absTabPath, err := filepath.Abs(tabPath)
-			if err == nil {
-				tabRel, err := filepath.Rel(e.git.root, absTabPath)
-				if err == nil && filepath.ToSlash(tabRel) == rel {
-					for _, st := range e.openFiles[e.activeTab].gitLineStat {
-						if st != ' ' {
-							return colNumber, true
-						}
-					}
-				}
-			}
-		}
-		return 0, false
-	}
-
-	// Untracked files should always show red; ignore any gitLineStat override
-	if s.Worktree == git.Untracked || s.Staging == git.Untracked {
+	if ok && (s.Worktree == git.Untracked || s.Staging == git.Untracked) {
 		return colRed, true
 	}
-
-	// For tracked files, check gitLineStat for unsaved changes
-	if e.openFiles[e.activeTab].gitLineStat != nil {
-		tabPath := e.openFiles[e.activeTab].filepath
-		if tabPath == "" {
-			tabPath = e.openFiles[e.activeTab].filename
-		}
-		absTabPath, err := filepath.Abs(tabPath)
-		if err == nil {
-			tabRel, err := filepath.Rel(e.git.root, absTabPath)
-			if err == nil && filepath.ToSlash(tabRel) == rel {
-				for _, st := range e.openFiles[e.activeTab].gitLineStat {
-					if st != ' ' {
-						return colNumber, true
-					}
-				}
-			}
-		}
+	// Unsaved or uncommitted edits in the open file.
+	if activeDirty && rel == activeRel {
+		return colNumber, true
 	}
-
+	if !ok {
+		return 0, false
+	}
 	switch {
 	case s.Worktree == git.Modified || s.Staging == git.Modified:
 		return colNumber, true
@@ -527,144 +454,92 @@ func (e *Editor) cmdDiff() {
 		e.msg("diff: no file")
 		return
 	}
-	tab := e.activeFile()
-	if tab.headContent == "" {
+	if !e.activeFile().inHead {
 		e.msg("diff: no committed version to compare against")
 		return
 	}
-	e.diffHunks = computeDiff(tab.headContent, e.buffer)
-	if len(e.diffHunks) == 0 {
+	e.cancelInput()
+	if !e.recomputeDiff() {
 		e.msg("diff: no changes")
 		return
-	}
-	e.diffLines = nil
-	for _, h := range e.diffHunks {
-		e.diffLines = append(e.diffLines, h.lines...)
 	}
 	e.diffIdx = 0
 	e.diffOff = 0
 	e.showDiff = true
+	e.setMode(modeEditor)
 	e.msg(fmt.Sprintf("diff: %d hunk(s)", len(e.diffHunks)))
 }
 
-func (e *Editor) diffRevertHunk() {
-	if e.diffIdx < 0 || e.diffIdx >= len(e.diffHunks) {
-		return
-	}
-	hunk := e.diffHunks[e.diffIdx]
-	tab := e.activeFile()
-	if tab.headContent == "" {
-		return
-	}
-
-	headLines := strings.Split(tab.headContent, "\n")
-	if len(headLines) == 1 && headLines[0] == "" {
-		headLines = nil
-	}
-
-	oldLines := headLines[hunk.oldStart:hunk.oldEnd]
-
-	e.saveUndoState(opNone)
-
-	before := make([]string, hunk.newStart)
-	copy(before, e.buffer[:hunk.newStart])
-	after := make([]string, len(e.buffer)-hunk.newEnd)
-	copy(after, e.buffer[hunk.newEnd:])
-
-	newBuf := make([]string, 0, len(before)+len(oldLines)+len(after))
-	newBuf = append(newBuf, before...)
-	newBuf = append(newBuf, oldLines...)
-	newBuf = append(newBuf, after...)
-	if len(newBuf) == 0 {
-		newBuf = []string{""}
-	}
-	e.buffer = newBuf
-	e.cursorInBounds()
-	e.setModified()
-
-	e.diffHunks = computeDiff(tab.headContent, e.buffer)
+// recomputeDiff rebuilds the hunk list and reports whether there are changes.
+func (e *Editor) recomputeDiff() bool {
+	e.diffHunks = computeDiff(e.activeFile().headLines, e.buffer)
 	e.diffLines = nil
 	for _, h := range e.diffHunks {
 		e.diffLines = append(e.diffLines, h.lines...)
 	}
-	if e.diffIdx >= len(e.diffHunks) {
-		e.diffIdx = len(e.diffHunks) - 1
+	return len(e.diffHunks) > 0
+}
+
+func (e *Editor) diffRevertHunk() {
+	tab := e.activeFile()
+	if e.diffIdx < 0 || e.diffIdx >= len(e.diffHunks) || !tab.inHead {
+		return
 	}
-	if len(e.diffHunks) == 0 {
+	hunk := e.diffHunks[e.diffIdx]
+	oldLines := tab.headLines[hunk.oldStart:hunk.oldEnd]
+
+	e.saveUndoState(opNone)
+	newBuf := make([]string, 0, len(e.buffer)-(hunk.newEnd-hunk.newStart)+len(oldLines))
+	newBuf = append(newBuf, e.buffer[:hunk.newStart]...)
+	newBuf = append(newBuf, oldLines...)
+	newBuf = append(newBuf, e.buffer[hunk.newEnd:]...)
+	if len(newBuf) == 0 {
+		newBuf = []string{""}
+	}
+	e.buffer = newBuf
+	e.selection = Selection{}
+	e.cursorInBounds()
+	e.setModified()
+
+	if !e.recomputeDiff() {
 		e.showDiff = false
 		e.msg("diff: all hunks reverted")
+		return
+	}
+	e.diffIdx = min(e.diffIdx, len(e.diffHunks)-1)
+	e.diffScrollToHunk()
+}
+
+// diffScrollToHunk scrolls so the selected hunk starts at the top.
+func (e *Editor) diffScrollToHunk() {
+	for i, dl := range e.diffLines {
+		if dl.hunkIdx == e.diffIdx {
+			e.diffOff = i
+			return
+		}
 	}
 }
 
 func (e *Editor) diffUp() {
-	if e.diffIdx > 0 {
-		e.diffIdx--
-	}
-	// find first line of the hunk
-	for i, dl := range e.diffLines {
-		if dl.hunkIdx == e.diffIdx {
-			e.diffOff = i
-			break
-		}
-	}
+	e.diffIdx = max(0, e.diffIdx-1)
+	e.diffScrollToHunk()
 }
 
 func (e *Editor) diffDown() {
-	if e.diffIdx < len(e.diffHunks)-1 {
-		e.diffIdx++
-	}
-	// find first line of the hunk
-	for i, dl := range e.diffLines {
-		if dl.hunkIdx == e.diffIdx {
-			e.diffOff = i
-			break
-		}
-	}
+	e.diffIdx = min(len(e.diffHunks)-1, e.diffIdx+1)
+	e.diffScrollToHunk()
 }
 
-func (e *Editor) diffPgUp() {
-	rows := e.diffRowCount()
-	e.diffOff -= rows
-	if e.diffOff < 0 {
-		e.diffOff = 0
+func (e *Editor) diffScrollTo(off int) {
+	if len(e.diffLines) == 0 {
+		return
 	}
-	if len(e.diffLines) > 0 {
-		e.diffIdx = e.diffLines[e.diffOff].hunkIdx
-	}
+	e.diffOff = clamp(off, 0, len(e.diffLines)-1)
+	e.diffIdx = e.diffLines[e.diffOff].hunkIdx
 }
 
-func (e *Editor) diffPgDn() {
-	rows := e.diffRowCount()
-	e.diffOff += rows
-	last := len(e.diffLines) - 1
-	if e.diffOff > last {
-		e.diffOff = last
-	}
-	if len(e.diffLines) > 0 {
-		e.diffIdx = e.diffLines[e.diffOff].hunkIdx
-	}
-}
-
-func (e *Editor) diffHome() {
-	e.diffOff = 0
-	if len(e.diffLines) > 0 {
-		e.diffIdx = e.diffLines[0].hunkIdx
-	}
-}
-
-func (e *Editor) diffEnd() {
-	last := len(e.diffLines) - 1
-	if last >= 0 {
-		e.diffOff = last
-		e.diffIdx = e.diffLines[last].hunkIdx
-	}
-}
-
-func (e *Editor) diffRowCount() int {
-	_, _, _, h := e.editorBox.GetRect()
-	boxH := h - 4
-	if boxH < 4 {
-		boxH = 4
-	}
-	return boxH
-}
+func (e *Editor) diffPgUp()         { e.diffScrollTo(e.diffOff - e.diffRowCount()) }
+func (e *Editor) diffPgDn()         { e.diffScrollTo(e.diffOff + e.diffRowCount()) }
+func (e *Editor) diffHome()         { e.diffScrollTo(0) }
+func (e *Editor) diffEnd()          { e.diffScrollTo(len(e.diffLines) - 1) }
+func (e *Editor) diffRowCount() int { _, h := e.screenSize(); return max(8, h-6) }

@@ -2,9 +2,224 @@ package main
 
 import (
 	"path/filepath"
+	"unicode"
 
 	"github.com/gdamore/tcell/v2"
 )
+
+// handleGlobalKey runs before any widget sees a key. It routes keys to open
+// overlays and handles shortcuts that work in both editor and sidebar mode.
+func (e *Editor) handleGlobalKey(event *tcell.EventKey) *tcell.EventKey {
+	switch {
+	case e.showFuzzy:
+		e.handleFuzzyKey(event)
+		return nil
+	case e.showTextSearch:
+		e.handleTextSearchKey(event)
+		return nil
+	case e.showThemePicker:
+		e.handleThemePickerKey(event)
+		return nil
+	case e.showDiff:
+		e.handleDiffKey(event)
+		return nil
+	case e.showHelp:
+		e.handleHelpKey(event)
+		return nil
+	}
+
+	key, mod := event.Key(), event.Modifiers()
+	// Always consume Ctrl+C: tview would otherwise quit the application.
+	if key == tcell.KeyCtrlC {
+		if e.mode == modeEditor && e.inputMode == inputNone {
+			e.copySel()
+		}
+		return nil
+	}
+	if e.inputMode != inputNone {
+		return event
+	}
+
+	alt := mod&tcell.ModAlt != 0
+	shift := mod&tcell.ModShift != 0
+	if key == tcell.KeyRune && alt {
+		switch unicode.ToLower(event.Rune()) {
+		case 't':
+			e.cmdThemePicker()
+			return nil
+		case 'd':
+			e.cmdDiff()
+			return nil
+		}
+	}
+	if alt && (key == tcell.KeyLeft || key == tcell.KeyRight) {
+		dir := 1
+		if key == tcell.KeyLeft {
+			dir = -1
+		}
+		if shift {
+			e.resizeSidebar(dir)
+		} else {
+			e.switchTab(dir)
+		}
+		return nil
+	}
+
+	switch key {
+	case tcell.KeyF1:
+		e.cmdHelp()
+	case tcell.KeyCtrlK:
+		e.cmdTextSearch()
+	case tcell.KeyCtrlF:
+		if !shift {
+			return event // mode-specific: search or filter
+		}
+		e.cmdTextSearch()
+	case tcell.KeyCtrlP:
+		e.cmdFuzzyFinder()
+	case tcell.KeyCtrlQ:
+		e.cmdQuit()
+	case tcell.KeyCtrlS:
+		e.cmdSave()
+	case tcell.KeyCtrlN:
+		e.cmdNew()
+	case tcell.KeyCtrlR:
+		e.toggleDotfiles()
+	case tcell.KeyCtrlB:
+		e.toggleSidebar()
+	default:
+		return event
+	}
+	return nil
+}
+
+func (e *Editor) handleFuzzyKey(event *tcell.EventKey) {
+	switch event.Key() {
+	case tcell.KeyRune:
+		if event.Modifiers()&(tcell.ModAlt|tcell.ModCtrl) != 0 {
+			return
+		}
+		e.fuzzyQuery += string(event.Rune())
+		e.updateFuzzy(e.fuzzyQuery)
+	case tcell.KeyBackspace, tcell.KeyBackspace2:
+		e.fuzzyQuery = trimLastRune(e.fuzzyQuery)
+		e.updateFuzzy(e.fuzzyQuery)
+	case tcell.KeyEnter:
+		e.fuzzyOpen()
+	case tcell.KeyEscape:
+		e.fuzzyCancel()
+	case tcell.KeyUp:
+		e.fuzzyMove(-1)
+	case tcell.KeyDown:
+		e.fuzzyMove(1)
+	case tcell.KeyPgUp:
+		e.fuzzyMove(-fuzzyRows)
+	case tcell.KeyPgDn:
+		e.fuzzyMove(fuzzyRows)
+	case tcell.KeyHome:
+		e.fuzzyMove(-len(e.fuzzyResults))
+	case tcell.KeyEnd:
+		e.fuzzyMove(len(e.fuzzyResults))
+	}
+}
+
+func (e *Editor) handleTextSearchKey(event *tcell.EventKey) {
+	rows := e.textSearchRowCount()
+	switch event.Key() {
+	case tcell.KeyRune:
+		if event.Modifiers()&(tcell.ModAlt|tcell.ModCtrl) != 0 {
+			return
+		}
+		e.textSearchQuery += string(event.Rune())
+		e.debounceTextSearch()
+	case tcell.KeyBackspace, tcell.KeyBackspace2:
+		e.textSearchQuery = trimLastRune(e.textSearchQuery)
+		e.debounceTextSearch()
+	case tcell.KeyEnter:
+		e.textSearchOpen()
+	case tcell.KeyEscape:
+		e.textSearchCancel()
+	case tcell.KeyUp:
+		e.textSearchMove(-1)
+	case tcell.KeyDown:
+		e.textSearchMove(1)
+	case tcell.KeyPgUp:
+		e.textSearchMove(-rows)
+	case tcell.KeyPgDn:
+		e.textSearchMove(rows)
+	case tcell.KeyHome:
+		e.textSearchMove(-len(e.textSearchResults))
+	case tcell.KeyEnd:
+		e.textSearchMove(len(e.textSearchResults))
+	case tcell.KeyLeft:
+		e.textSearchScroll(-8)
+	case tcell.KeyRight:
+		e.textSearchScroll(8)
+	}
+}
+
+func (e *Editor) handleThemePickerKey(event *tcell.EventKey) {
+	switch event.Key() {
+	case tcell.KeyUp:
+		e.themePickerMove(-1)
+	case tcell.KeyDown:
+		e.themePickerMove(1)
+	case tcell.KeyPgUp:
+		e.themePickerMove(-e.themePickerRowCount())
+	case tcell.KeyPgDn:
+		e.themePickerMove(e.themePickerRowCount())
+	case tcell.KeyHome:
+		e.themePickerMove(-len(themes))
+	case tcell.KeyEnd:
+		e.themePickerMove(len(themes))
+	case tcell.KeyEnter:
+		e.themePickerConfirm()
+	case tcell.KeyEscape:
+		e.themePickerCancel()
+	}
+}
+
+func (e *Editor) handleDiffKey(event *tcell.EventKey) {
+	switch event.Key() {
+	case tcell.KeyEscape:
+		e.showDiff = false
+		e.msg("")
+	case tcell.KeyUp:
+		e.diffUp()
+	case tcell.KeyDown:
+		e.diffDown()
+	case tcell.KeyPgUp:
+		e.diffPgUp()
+	case tcell.KeyPgDn:
+		e.diffPgDn()
+	case tcell.KeyHome:
+		e.diffHome()
+	case tcell.KeyEnd:
+		e.diffEnd()
+	case tcell.KeyEnter:
+		e.diffRevertHunk()
+	}
+}
+
+func (e *Editor) handleHelpKey(event *tcell.EventKey) {
+	switch event.Key() {
+	case tcell.KeyEscape, tcell.KeyF1:
+		e.showHelp = false
+	case tcell.KeyUp:
+		e.helpOffset--
+	case tcell.KeyDown:
+		e.helpOffset++
+	case tcell.KeyPgUp:
+		e.helpOffset -= 10
+	case tcell.KeyPgDn:
+		e.helpOffset += 10
+	case tcell.KeyHome:
+		e.helpOffset = 0
+	case tcell.KeyEnd:
+		e.helpOffset = len(e.helpLines)
+	}
+	e.helpOffset = max(0, e.helpOffset) // upper bound is applied when drawing
+}
 
 func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 	key := event.Key()
@@ -13,252 +228,103 @@ func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 	hasCtrl := mod&tcell.ModCtrl != 0
 	hasAlt := mod&tcell.ModAlt != 0
 
-	if e.showFuzzy {
-		return event
+	// Anything other than typing or deleting ends the current undo group.
+	switch key {
+	case tcell.KeyRune, tcell.KeyBackspace, tcell.KeyBackspace2, tcell.KeyDelete:
+	default:
+		e.breakUndoGroup()
 	}
-
-	if e.showDiff {
-		return event
-	}
-
-	if key == tcell.KeyRune && mod&tcell.ModAlt != 0 && (event.Rune() == 't' || event.Rune() == 'T') {
-		e.cmdThemePicker()
-		return nil
-	}
-
-	if key == tcell.KeyRune && mod&tcell.ModAlt != 0 && (event.Rune() == 'd' || event.Rune() == 'D') {
-		if !e.showDiff {
-			e.cmdDiff()
-		}
-		return nil
+	// Vertical movement keeps the preferred column; everything else resets it.
+	switch key {
+	case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn:
+	default:
+		e.haveWantX = false
 	}
 
 	if key == tcell.KeyCtrlUnderscore || (key == tcell.KeyRune && hasCtrl && event.Rune() == '/') {
 		e.toggleComment()
-		return nil
-	}
-
-	if key == tcell.KeyEnd && hasCtrl {
-		e.selection = Selection{}
-		e.cursor.Y = len(e.buffer) - 1
-		e.cursor.X = e.lineLen(e.cursor.Y)
-		e.cursorInBounds()
 		e.scrollCursor()
-		return nil
-	}
-
-	if key == tcell.KeyHome && hasCtrl {
-		e.selection = Selection{}
-		e.cursor.Y = 0
-		e.cursor.X = 0
-		e.cursorInBounds()
-		e.scrollCursor()
-		return nil
-	}
-
-	if key == tcell.KeyCtrlK || (key == tcell.KeyCtrlF && hasShift) {
-		if !e.showTextSearch {
-			e.cmdTextSearch()
-		}
 		return nil
 	}
 
 	switch key {
 	case tcell.KeyCtrlV:
 		e.pasteClip()
-		return nil
 	case tcell.KeyCtrlX:
 		e.cutSel()
-		return nil
-	case tcell.KeyCtrlS:
-		e.cmdSave()
-		return nil
 	case tcell.KeyCtrlO:
 		e.cmdOpen()
 		return nil
-	case tcell.KeyCtrlN:
-		e.cmdNew()
-		return nil
 	case tcell.KeyCtrlA:
 		lastY := len(e.buffer) - 1
-		lastX := e.lineLen(lastY)
-		e.selection = Selection{Start: Point{}, End: Point{X: lastX, Y: lastY}, Active: true}
+		e.selection = Selection{Start: Point{}, End: Point{X: e.lineLen(lastY), Y: lastY}, Active: true}
 		e.msg("selected all")
 		return nil
 	case tcell.KeyCtrlD:
 		e.duplicateLine()
-		return nil
 	case tcell.KeyCtrlW:
 		e.closeTab()
-		return nil
-	case tcell.KeyCtrlR:
-		e.hideDotfiles = !e.hideDotfiles
-		e.refreshDir()
-		e.saveSettings()
-		return nil
-	case tcell.KeyCtrlQ:
-		e.app.Stop()
-		e.running = false
 		return nil
 	case tcell.KeyCtrlF:
 		e.cmdSearch()
 		return nil
-	case tcell.KeyCtrlP:
-		e.cmdFuzzyFinder()
-		return nil
-	case tcell.KeyF1:
-		e.cmdHelp()
-		return nil
 	case tcell.KeyCtrlZ:
 		e.undo()
-		return nil
 	case tcell.KeyCtrlY:
 		e.redo()
-		return nil
-	case tcell.KeyCtrlB:
-		if !e.showSidebar {
-			e.showSidebar = true
-			e.mode = "sidebar"
-			e.rebuildSidebarVisibility()
-			e.app.SetFocus(e.sidebar)
-		} else {
-			e.mode = "sidebar"
-			e.app.SetFocus(e.sidebar)
-		}
-		return nil
 	case tcell.KeyCtrlT:
 		e.cmdRevealInSidebar()
+		return nil
+	case tcell.KeyCtrlG:
+		e.showInput(inputGoto, "go to line: ")
 		return nil
 	case tcell.KeyEscape:
 		e.selection = Selection{}
 		return nil
 	case tcell.KeyUp:
-		if !hasShift && e.selection.Active {
-			e.selection = Selection{}
-		}
-		if hasShift {
-			e.selectExtend(Point{X: e.cursor.X, Y: e.cursor.Y - 1})
-		}
-		e.cursor.Y--
-		e.cursorInBounds()
-		if hasShift {
-			e.selection.End = e.cursor
-		}
+		e.moveVertical(-1, hasShift)
 	case tcell.KeyDown:
-		if !hasShift && e.selection.Active {
-			e.selection = Selection{}
-		}
-		if hasShift {
-			e.selectExtend(Point{X: e.cursor.X, Y: e.cursor.Y + 1})
-		}
-		e.cursor.Y++
-		e.cursorInBounds()
-		if hasShift {
-			e.selection.End = e.cursor
-		}
-	case tcell.KeyLeft:
-		if hasShift && hasAlt {
-			e.resizeSidebar(-1)
-		} else if hasAlt {
-			e.switchTab(-1)
-		} else if hasCtrl {
-			if !hasShift && e.selection.Active {
-				e.selection = Selection{}
-			}
-			if hasShift && !e.selection.Active {
-				e.selection.Start = e.cursor
-				e.selection.Active = true
-			}
-			e.moveWordLeft()
-			if hasShift {
-				e.selection.End = e.cursor
-			}
-		} else {
-			if !hasShift && e.selection.Active {
-				e.selection = Selection{}
-			}
-			if hasShift {
-				e.selectExtend(Point{X: e.cursor.X - 1, Y: e.cursor.Y})
-			}
-			e.cursor.X--
-			if e.cursor.X < 0 {
-				if e.cursor.Y > 0 {
-					e.cursor.Y--
-					e.cursor.X = e.lineLen(e.cursor.Y)
-				} else {
-					e.cursor.X = 0
-				}
-			}
-			e.cursorInBounds()
-			if hasShift {
-				e.selection.End = e.cursor
-			}
-		}
-	case tcell.KeyRight:
-		if hasShift && hasAlt {
-			e.resizeSidebar(1)
-		} else if hasAlt {
-			e.switchTab(1)
-		} else if hasCtrl {
-			if !hasShift && e.selection.Active {
-				e.selection = Selection{}
-			}
-			if hasShift && !e.selection.Active {
-				e.selection.Start = e.cursor
-				e.selection.Active = true
-			}
-			e.moveWordRight()
-			if hasShift {
-				e.selection.End = e.cursor
-			}
-		} else {
-			if !hasShift && e.selection.Active {
-				e.selection = Selection{}
-			}
-			if hasShift {
-				e.selectExtend(Point{X: e.cursor.X + 1, Y: e.cursor.Y})
-			}
-			e.cursor.X++
-			if e.cursor.X > e.lineLen(e.cursor.Y) {
-				if e.cursor.Y < len(e.buffer)-1 {
-					e.cursor.Y++
-					e.cursor.X = 0
-				} else {
-					e.cursor.X = e.lineLen(e.cursor.Y)
-				}
-			}
-			e.cursorInBounds()
-			if hasShift {
-				e.selection.End = e.cursor
-			}
-		}
-	case tcell.KeyHome:
-		e.cursor.X = 0
-		if hasShift && e.selection.Active {
-			e.selection.End = e.cursor
-		} else {
-			e.selection = Selection{}
-		}
-	case tcell.KeyEnd:
-		e.cursor.X = e.lineLen(e.cursor.Y)
-		if hasShift && e.selection.Active {
-			e.selection.End = e.cursor
-		} else {
-			e.selection = Selection{}
-		}
+		e.moveVertical(1, hasShift)
 	case tcell.KeyPgUp:
-		_, _, _, height := e.editorBox.GetRect()
-		e.cursor.Y -= height - 1
-		e.cursorInBounds()
-		e.selection = Selection{}
+		e.moveVertical(-e.pageSize(), hasShift)
 	case tcell.KeyPgDn:
-		_, _, _, height := e.editorBox.GetRect()
-		e.cursor.Y += height - 1
-		e.cursorInBounds()
-		e.selection = Selection{}
-	case tcell.KeyCtrlG:
-		e.showInput("goto", "go to line: ")
-		return nil
+		e.moveVertical(e.pageSize(), hasShift)
+	case tcell.KeyLeft:
+		e.beginMove(hasShift)
+		if hasCtrl {
+			e.moveWordLeft()
+		} else if e.cursor.X > 0 {
+			e.cursor.X--
+		} else if e.cursor.Y > 0 {
+			e.cursor.Y--
+			e.cursor.X = e.lineLen(e.cursor.Y)
+		}
+		e.endMove(hasShift)
+	case tcell.KeyRight:
+		e.beginMove(hasShift)
+		if hasCtrl {
+			e.moveWordRight()
+		} else if e.cursor.X < e.lineLen(e.cursor.Y) {
+			e.cursor.X++
+		} else if e.cursor.Y < len(e.buffer)-1 {
+			e.cursor.Y++
+			e.cursor.X = 0
+		}
+		e.endMove(hasShift)
+	case tcell.KeyHome:
+		e.beginMove(hasShift)
+		if hasCtrl {
+			e.cursor.Y = 0
+		}
+		e.cursor.X = 0
+		e.endMove(hasShift)
+	case tcell.KeyEnd:
+		e.beginMove(hasShift)
+		if hasCtrl {
+			e.cursor.Y = len(e.buffer) - 1
+		}
+		e.cursor.X = e.lineLen(e.cursor.Y)
+		e.endMove(hasShift)
 	case tcell.KeyEnter:
 		e.insertText("\n")
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
@@ -278,6 +344,9 @@ func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 	case tcell.KeyBacktab:
 		e.unindentSelection()
 	case tcell.KeyRune:
+		if hasAlt {
+			return event
+		}
 		e.insertText(string(event.Rune()))
 	default:
 		return event
@@ -289,246 +358,157 @@ func (e *Editor) handleEditorKey(event *tcell.EventKey) *tcell.EventKey {
 }
 
 func (e *Editor) handleSidebarKey(event *tcell.EventKey) *tcell.EventKey {
-	if event.Key() == tcell.KeyRune && event.Modifiers()&tcell.ModAlt != 0 && (event.Rune() == 't' || event.Rune() == 'T') {
-		e.cmdThemePicker()
-		return nil
-	}
-
+	n := len(e.sidebarFiles)
 	switch event.Key() {
 	case tcell.KeyUp:
-		if e.sidebarIdx > 0 {
-			e.sidebarIdx--
-		}
+		e.sidebarIdx = max(0, e.sidebarIdx-1)
 	case tcell.KeyDown:
-		if e.sidebarIdx < len(e.sidebarFiles)-1 {
-			e.sidebarIdx++
-		}
-	case tcell.KeyLeft:
-		if event.Modifiers()&tcell.ModAlt != 0 && event.Modifiers()&tcell.ModShift != 0 {
-			e.resizeSidebar(-1)
-		} else if event.Modifiers()&tcell.ModAlt != 0 {
-			e.switchTab(-1)
-		} else {
-			absDir, _ := filepath.Abs(e.sidebarDir)
-			parent := filepath.Dir(absDir)
-			if parent != absDir {
-				e.sidebarDirIdx[absDir] = e.sidebarIdx
-				e.sidebarDir = parent
-				if saved, ok := e.sidebarDirIdx[parent]; ok {
-					e.sidebarIdx = saved
-				} else {
-					e.sidebarIdx = 0
-				}
-				e.sidebarOff = 0
-				e.refreshDir()
-			}
-		}
-		return nil
-	case tcell.KeyRight:
-		if event.Modifiers()&tcell.ModAlt != 0 && event.Modifiers()&tcell.ModShift != 0 {
-			e.resizeSidebar(1)
-		} else if event.Modifiers()&tcell.ModAlt != 0 {
-			e.switchTab(1)
-		} else {
-			e.sidebarEnterDir()
-		}
-		return nil
+		e.sidebarIdx = clamp(e.sidebarIdx+1, 0, max(0, n-1))
 	case tcell.KeyHome:
 		e.sidebarIdx = 0
 	case tcell.KeyEnd:
-		e.sidebarIdx = len(e.sidebarFiles) - 1
+		e.sidebarIdx = max(0, n-1)
 	case tcell.KeyPgUp:
-		rows := e.getSidebarHeight()
-		e.sidebarIdx -= rows
-		if e.sidebarIdx < 0 {
-			e.sidebarIdx = 0
-		}
+		e.sidebarIdx = max(0, e.sidebarIdx-e.getSidebarHeight())
 	case tcell.KeyPgDn:
-		rows := e.getSidebarHeight()
-		e.sidebarIdx += rows
-		if e.sidebarIdx >= len(e.sidebarFiles) {
-			e.sidebarIdx = len(e.sidebarFiles) - 1
+		e.sidebarIdx = clamp(e.sidebarIdx+e.getSidebarHeight(), 0, max(0, n-1))
+	case tcell.KeyLeft:
+		if parent := filepath.Dir(e.sidebarDir); parent != e.sidebarDir {
+			e.changeSidebarDir(parent)
 		}
-	case tcell.KeyEnter:
-		e.sidebarEnterDir()
-		return nil
-	case tcell.KeyCtrlR:
-		e.hideDotfiles = !e.hideDotfiles
-		e.refreshDir()
-		e.saveSettings()
-		return nil
-	case tcell.KeyCtrlN:
-		e.cmdNew()
-		return nil
+	case tcell.KeyRight, tcell.KeyEnter:
+		e.onSidebarSelectItem(e.sidebarIdx)
+	case tcell.KeyCtrlF:
+		e.showInput(inputFilter, "filter: ")
 	case tcell.KeyDelete:
 		e.deleteSidebarFile()
-		return nil
 	case tcell.KeyEscape:
 		if e.sidebarFilter != "" {
-			e.sidebarFilter = ""
-			e.sidebarFiles = e.sidebarAllFiles
-			if e.sidebarIdx >= len(e.sidebarFiles) {
-				e.sidebarIdx = 0
-			}
-			return nil
-		}
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
-		return nil
-	case tcell.KeyCtrlB:
-		e.showSidebar = false
-		e.mode = "editor"
-		e.rebuildSidebarVisibility()
-		e.app.SetFocus(e.editorBox)
-		return nil
-	case tcell.KeyTab:
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
-		return nil
-	case tcell.KeyCtrlQ:
-		e.app.Stop()
-		e.running = false
-		return nil
-	case tcell.KeyCtrlP:
-		e.cmdFuzzyFinder()
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
-		return nil
-	case tcell.KeyCtrlK:
-		if !e.showTextSearch {
-			e.cmdTextSearch()
-		}
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
-		return nil
-	case tcell.KeyCtrlF:
-		e.showInput("filesearch", "filter: ")
-		return nil
-	case tcell.KeyF1:
-		e.cmdHelp()
-		return nil
-	case tcell.KeyCtrlS:
-		if e.filename == "" {
-			e.showInput("save", "save as: ")
+			e.clearSidebarFilter()
 		} else {
-			e.saveFile(e.filename)
+			e.setMode(modeEditor)
 		}
-		return nil
-	}
-
-	rows := e.getSidebarHeight()
-	if e.sidebarIdx < e.sidebarOff {
-		e.sidebarOff = e.sidebarIdx
-	}
-	if e.sidebarIdx >= e.sidebarOff+rows {
-		e.sidebarOff = e.sidebarIdx - rows + 1
-	}
-
-	return event
-}
-
-func (e *Editor) selectExtend(p Point) {
-	if !e.selection.Active {
-		e.selection.Start = e.cursor
-		e.selection.Active = true
-	}
-	e.selection.End = p
-}
-
-func (e *Editor) inSelection(p Point) bool {
-	if !e.selection.Active {
-		return false
-	}
-	start, end := e.selection.Start, e.selection.End
-	if start.Y > end.Y || (start.Y == end.Y && start.X > end.X) {
-		start, end = end, start
-	}
-	switch {
-	case p.Y > start.Y && p.Y < end.Y:
-		return true
-	case p.Y == start.Y && p.Y == end.Y:
-		return p.X >= start.X && p.X < end.X
-	case p.Y == start.Y:
-		return p.X >= start.X
-	case p.Y == end.Y:
-		return p.X < end.X
+	case tcell.KeyTab:
+		e.setMode(modeEditor)
 	default:
-		return false
+		return event
 	}
+	e.ensureSidebarVisible()
+	return nil
+}
+
+// beginMove prepares the selection for a cursor movement: with shift it
+// starts (or keeps) a selection anchored at the cursor, without it clears it.
+func (e *Editor) beginMove(shift bool) {
+	if !shift {
+		e.selection = Selection{}
+		return
+	}
+	if !e.selection.Active {
+		e.selection = Selection{Active: true, Start: e.cursor, End: e.cursor}
+	}
+}
+
+// endMove finishes a cursor movement started with beginMove.
+func (e *Editor) endMove(shift bool) {
+	e.cursorInBounds()
+	if shift {
+		e.selection.End = e.cursor
+		if e.selection.End == e.selection.Start {
+			e.selection = Selection{}
+		}
+	}
+}
+
+// moveVertical moves the cursor by delta lines, keeping the preferred column.
+func (e *Editor) moveVertical(delta int, shift bool) {
+	e.beginMove(shift)
+	if !e.haveWantX {
+		e.wantX = bufToDisp([]rune(e.buffer[e.cursor.Y]), e.cursor.X)
+		e.haveWantX = true
+	}
+	e.cursor.Y = clamp(e.cursor.Y+delta, 0, len(e.buffer)-1)
+	e.cursor.X = dispToBuf([]rune(e.buffer[e.cursor.Y]), e.wantX)
+	e.endMove(shift)
+}
+
+func (e *Editor) pageSize() int {
+	_, th := e.textArea()
+	return max(1, th-1)
 }
 
 func (e *Editor) deleteBackward() {
-	e.saveUndoState(opDeleteBk)
 	if e.selection.Active {
+		e.breakUndoGroup()
+		e.saveUndoState(opDeleteBk)
 		e.deleteSelection()
 		return
 	}
+	if e.cursor.X == 0 && e.cursor.Y == 0 {
+		return
+	}
+	e.saveUndoState(opDeleteBk)
 	if e.cursor.X > 0 {
 		runes := []rune(e.buffer[e.cursor.Y])
-		e.buffer[e.cursor.Y] = string(append(runes[:e.cursor.X-1], runes[e.cursor.X:]...))
+		e.buffer[e.cursor.Y] = string(runes[:e.cursor.X-1]) + string(runes[e.cursor.X:])
 		e.cursor.X--
-		e.setModified()
-	} else if e.cursor.Y > 0 {
-		prev := len([]rune(e.buffer[e.cursor.Y-1]))
+	} else {
+		prev := e.lineLen(e.cursor.Y - 1)
 		e.buffer[e.cursor.Y-1] += e.buffer[e.cursor.Y]
 		e.buffer = append(e.buffer[:e.cursor.Y], e.buffer[e.cursor.Y+1:]...)
 		e.cursor.Y--
 		e.cursor.X = prev
-		e.setModified()
 	}
+	e.setModified()
 }
 
 func (e *Editor) deleteForward() {
-	e.saveUndoState(opDeleteFd)
 	if e.selection.Active {
+		e.breakUndoGroup()
+		e.saveUndoState(opDeleteFd)
 		e.deleteSelection()
 		return
 	}
 	runes := []rune(e.buffer[e.cursor.Y])
+	if e.cursor.X >= len(runes) && e.cursor.Y >= len(e.buffer)-1 {
+		return
+	}
+	e.saveUndoState(opDeleteFd)
 	if e.cursor.X < len(runes) {
-		e.buffer[e.cursor.Y] = string(append(runes[:e.cursor.X], runes[e.cursor.X+1:]...))
-		e.setModified()
-	} else if e.cursor.Y < len(e.buffer)-1 {
+		e.buffer[e.cursor.Y] = string(runes[:e.cursor.X]) + string(runes[e.cursor.X+1:])
+	} else {
 		e.buffer[e.cursor.Y] += e.buffer[e.cursor.Y+1]
 		e.buffer = append(e.buffer[:e.cursor.Y+1], e.buffer[e.cursor.Y+2:]...)
-		e.setModified()
 	}
+	e.setModified()
 }
 
 func (e *Editor) deleteLine() {
 	e.saveUndoState(opNone)
+	e.selection = Selection{}
 	if len(e.buffer) == 1 {
 		e.buffer[0] = ""
-		e.cursor.X = 0
-		e.setModified()
-		e.selection = Selection{}
-		return
-	}
-	y := e.cursor.Y
-	e.buffer = append(e.buffer[:y], e.buffer[y+1:]...)
-	if y >= len(e.buffer) {
-		e.cursor.Y = len(e.buffer) - 1
+	} else {
+		y := e.cursor.Y
+		e.buffer = append(e.buffer[:y], e.buffer[y+1:]...)
 	}
 	e.cursor.X = 0
 	e.cursorInBounds()
 	e.setModified()
-	e.selection = Selection{}
 	e.msg("deleted line")
 }
 
 func (e *Editor) duplicateLine() {
 	e.saveUndoState(opNone)
-	line := e.buffer[e.cursor.Y]
-	dup := line
-	e.buffer = append(e.buffer, "")
-	copy(e.buffer[e.cursor.Y+2:], e.buffer[e.cursor.Y+1:])
-	e.buffer[e.cursor.Y+1] = dup
+	y := e.cursor.Y
+	e.buffer = append(e.buffer[:y+1], append([]string{e.buffer[y]}, e.buffer[y+1:]...)...)
 	e.cursor.Y++
-	e.cursor.X = 0
-	e.setModified()
 	e.selection = Selection{}
+	e.setModified()
 	e.msg("duplicated line")
 }
+
+func isSpace(r rune) bool { return r == ' ' || r == '\t' }
 
 func (e *Editor) moveWordLeft() {
 	if e.cursor.X <= 0 {
@@ -539,11 +519,11 @@ func (e *Editor) moveWordLeft() {
 		return
 	}
 	runes := []rune(e.buffer[e.cursor.Y])
-	x := e.cursor.X - 1
-	for x > 0 && (runes[x] == ' ' || runes[x] == '\t') {
+	x := min(e.cursor.X, len(runes))
+	for x > 0 && isSpace(runes[x-1]) {
 		x--
 	}
-	for x > 0 && runes[x-1] != ' ' && runes[x-1] != '\t' {
+	for x > 0 && !isSpace(runes[x-1]) {
 		x--
 	}
 	e.cursor.X = x
@@ -559,11 +539,19 @@ func (e *Editor) moveWordRight() {
 		return
 	}
 	x := e.cursor.X
-	for x < len(runes) && runes[x] != ' ' && runes[x] != '\t' {
+	for x < len(runes) && !isSpace(runes[x]) {
 		x++
 	}
-	for x < len(runes) && (runes[x] == ' ' || runes[x] == '\t') {
+	for x < len(runes) && isSpace(runes[x]) {
 		x++
 	}
 	e.cursor.X = x
+}
+
+func trimLastRune(s string) string {
+	r := []rune(s)
+	if len(r) == 0 {
+		return s
+	}
+	return string(r[:len(r)-1])
 }

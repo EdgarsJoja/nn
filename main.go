@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,19 +15,48 @@ import (
 	"github.com/rivo/tview"
 )
 
+type editorMode string
+
+const (
+	modeEditor  editorMode = "editor"
+	modeSidebar editorMode = "sidebar"
+)
+
+type inputKind string
+
+const (
+	inputNone    inputKind = ""
+	inputSave    inputKind = "save"
+	inputOpen    inputKind = "open"
+	inputNew     inputKind = "new"
+	inputGoto    inputKind = "goto"
+	inputConfirm inputKind = "confirm"
+	inputSearch  inputKind = "search"
+	inputFilter  inputKind = "filter"
+)
+
+const msgDuration = 4 * time.Second
+
+type tabHit struct{ x0, x1, idx int }
+
 type Editor struct {
 	app   *tview.Application
 	pages *tview.Pages
 
+	// Active tab state, synced with openFiles[activeTab] by
+	// saveCurrentTab / restoreTab.
 	buffer    []string
 	cursor    Point
 	offset    Point
 	selection Selection
-	clipboard string
 	filename  string
 	modified  bool
 
-	editorBox  *tview.Box
+	clipboard string
+	wantX     int // preferred display column for vertical movement
+	haveWantX bool
+
+	editorBox  *editorView
 	statusBox  *tview.Box
 	sidebar    *tview.Box
 	inputField *tview.InputField
@@ -36,67 +66,74 @@ type Editor struct {
 	helpLines  []string
 	helpOffset int
 
-	sidebarDir   string
-	sidebarFiles []string
-	sidebarIdx   int
-	sidebarOff   int
-	showSidebar  bool
-	sidebarWidth int
-	hideDotfiles bool
-	sidebarFilter string
+	sidebarDir      string // always absolute
+	sidebarFiles    []string
+	sidebarIdx      int
+	sidebarOff      int
+	showSidebar     bool
+	sidebarWidth    int
+	hideDotfiles    bool
+	sidebarFilter   string
 	sidebarAllFiles []string
-	sidebarDirIdx map[string]int
+	sidebarDirIdx   map[string]int
 
 	initialDir string
 
-	mode      string
-	inputMode string
+	mode           editorMode
+	inputMode      inputKind
+	pendingConfirm func()
 
 	message  string
-	msgTimer int
+	msgUntil time.Time
+	msgTimer *time.Timer
 
-	running   bool
 	themeIdx  int
 	openFiles []*FileTab
 	activeTab int
 	tabOffset int
+	tabHits   []tabHit
+
+	mouseDrag        bool
+	mouseX, mouseY   int
+	lastSidebarClick time.Time
 
 	searchQuery   string
 	searchMatches []Point
 	searchIdx     int
+	searchOrigin  Point
 
-	undoStack []undoState
-	redoStack []undoState
-	lastOp    int
+	git        *gitInfo
+	gitBusy    bool
+	gitPending bool
+	gitDirty   bool // recompute line stats on next draw
 
-	pendingDelPath string
-	git           *gitInfo
+	reparseTimer *time.Timer
 
-	gitDirty          bool
-	tokenizeDebounce  int
-
-	fuzzyResults []fuzzyResult
-	fuzzyIdx     int
-	fuzzyOff     int
-	showFuzzy    bool
-	fuzzyFiles   []fuzzyFileInfo
-	fuzzyQuery   string
-	fuzzyPrevQuery string
+	fuzzyResults        []fuzzyResult
+	fuzzyIdx            int
+	fuzzyOff            int
+	showFuzzy           bool
+	fuzzyFiles          []fuzzyFileInfo
+	fuzzyScanning       bool
+	fuzzyQuery          string
+	fuzzyPrevQuery      string
 	fuzzyPrevCandidates []int
 
 	textSearchResults []TextSearchResult
 	textSearchIdx     int
 	textSearchOff     int
 	textSearchHOff    int
+	textSearchHOffIdx int // result textSearchHOff was computed for
 	showTextSearch    bool
 	textSearchQuery   string
-	textSearchFiles   []string
-	textSearchCache   map[string][]string
+	textSearchFiles   []textFile
+	textSearchLoading bool
+	textSearchGen     int
 	textSearchTimer   *time.Timer
 
-	showThemePicker   bool
-	themePickerIdx    int
-	themePickerOff    int
+	showThemePicker    bool
+	themePickerIdx     int
+	themePickerOff     int
 	themePickerPrevIdx int
 
 	showDiff  bool
@@ -106,333 +143,358 @@ type Editor struct {
 	diffOff   int
 }
 
+// editorView is the text area widget. It embeds a Box and adds bracketed
+// paste support.
+type editorView struct {
+	*tview.Box
+	e *Editor
+}
+
+func (v *editorView) PasteHandler() func(string, func(tview.Primitive)) {
+	return func(text string, _ func(tview.Primitive)) {
+		v.e.handlePaste(text)
+	}
+}
+
+func (e *Editor) handlePaste(text string) {
+	firstLine, _, _ := strings.Cut(strings.ReplaceAll(text, "\r", "\n"), "\n")
+	switch {
+	case e.showFuzzy:
+		e.fuzzyQuery += firstLine
+		e.updateFuzzy(e.fuzzyQuery)
+	case e.showTextSearch:
+		e.textSearchQuery += firstLine
+		e.debounceTextSearch()
+	case e.showThemePicker, e.showDiff, e.showHelp:
+	default:
+		e.pasteText(text)
+		e.scrollCursor()
+	}
+}
+
 func (e *Editor) msg(text string) {
 	e.message = text
-	e.msgTimer = 80
+	e.msgUntil = time.Now().Add(msgDuration)
+	if e.msgTimer != nil {
+		e.msgTimer.Stop()
+	}
+	if text != "" {
+		// Redraw once the message expires so it disappears.
+		e.msgTimer = time.AfterFunc(msgDuration+50*time.Millisecond, func() {
+			e.app.QueueUpdateDraw(func() {})
+		})
+	}
 }
 
-func (e *Editor) showInput(mode, prompt string) {
-	e.inputMode = mode
-	e.inputField.SetLabel(prompt)
-	e.inputField.SetText("")
-	e.mainFlex.RemoveItem(e.statusBox)
-	e.mainFlex.AddItem(e.inputField, 1, 0, true)
-	e.app.SetFocus(e.inputField)
+func (e *Editor) screenSize() (int, int) {
+	_, _, w, h := e.pages.GetRect()
+	return w, h
 }
 
-func (e *Editor) submitInput() {
-	val := e.inputField.GetText()
-	e.mainFlex.RemoveItem(e.inputField)
-	e.mainFlex.AddItem(e.statusBox, 1, 0, false)
-	if e.mode == "sidebar" {
+// ---------------------------------------------------------------------------
+// Mode, focus and the input line
+
+func (e *Editor) setMode(m editorMode) {
+	if m == modeSidebar && !e.showSidebar {
+		m = modeEditor
+	}
+	e.mode = m
+	if e.inputMode != inputNone {
+		return // keep focus on the input field
+	}
+	if m == modeSidebar {
 		e.app.SetFocus(e.sidebar)
 	} else {
 		e.app.SetFocus(e.editorBox)
 	}
+}
 
-	switch e.inputMode {
-	case "save":
-		e.saveFile(val)
-		e.refreshDir()
-	case "open":
-		e.loadFile(val)
-	case "new":
-		e.saveCurrentTab()
-		newPath := filepath.Join(e.sidebarDir, val)
-		absPath, _ := filepath.Abs(newPath)
-		e.openFiles = append(e.openFiles, &FileTab{
-			filename: newPath,
-			filepath: absPath,
-			buffer:   []string{""},
-		})
-		e.restoreTab(len(e.openFiles) - 1)
-		e.refreshDir()
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
-		e.msg("new file: " + newPath)
-	case "goto":
-		n, err := strconv.Atoi(val)
+func (e *Editor) showInput(mode inputKind, prompt string) {
+	if e.inputMode == inputNone {
+		e.mainFlex.RemoveItem(e.statusBox)
+		e.mainFlex.AddItem(e.inputField, 1, 0, true)
+	}
+	e.inputMode = mode
+	e.inputField.SetLabel(prompt)
+	e.inputField.SetText("")
+	e.app.SetFocus(e.inputField)
+}
+
+// hideInput swaps the input field back for the status bar and refocuses.
+func (e *Editor) hideInput() {
+	if e.inputMode == inputNone {
+		return
+	}
+	e.inputMode = inputNone
+	e.mainFlex.RemoveItem(e.inputField)
+	e.mainFlex.AddItem(e.statusBox, 1, 0, false)
+	e.setMode(e.mode)
+}
+
+// confirm asks a y/n question and runs fn on "y".
+func (e *Editor) confirm(prompt string, fn func()) {
+	e.pendingConfirm = fn
+	e.showInput(inputConfirm, prompt+" (y/n) ")
+}
+
+func (e *Editor) submitInput() {
+	val := e.inputField.GetText()
+	mode := e.inputMode
+	e.hideInput()
+
+	switch mode {
+	case inputSave:
+		e.saveAs(val)
+	case inputOpen:
+		if strings.TrimSpace(val) != "" && e.loadFile(e.resolvePath(val)) {
+			e.setMode(modeEditor)
+		}
+	case inputNew:
+		e.createNew(val)
+	case inputGoto:
+		n, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || n < 1 || n > len(e.buffer) {
 			e.msg("invalid line number")
 			break
 		}
 		e.selection = Selection{}
-		e.cursor.Y = n - 1
-		e.cursor.X = 0
-		e.cursorInBounds()
+		e.cursor = Point{X: 0, Y: n - 1}
 		e.centerOnCursor()
-	case "confirm":
-		if val == "y" || val == "Y" {
-			if err := os.RemoveAll(e.pendingDelPath); err != nil {
-				e.msg("error: " + err.Error())
-			} else {
-				e.msg("deleted " + filepath.Base(e.pendingDelPath))
-			}
-			e.refreshDir()
+	case inputConfirm:
+		fn := e.pendingConfirm
+		e.pendingConfirm = nil
+		if fn != nil && strings.EqualFold(strings.TrimSpace(val), "y") {
+			fn()
 		}
-		e.pendingDelPath = ""
 	}
 }
 
 func (e *Editor) cancelInput() {
 	switch e.inputMode {
-	case "search":
-		e.searchQuery = ""
-		e.searchMatches = nil
-		e.searchIdx = 0
-	case "filesearch":
-		e.sidebarFilter = ""
-		e.sidebarFiles = e.sidebarAllFiles
-		if e.sidebarIdx >= len(e.sidebarFiles) {
-			e.sidebarIdx = 0
-		}
-	case "confirm":
-		e.pendingDelPath = ""
+	case inputNone:
+		return
+	case inputSearch:
+		e.clearSearch()
+		e.cursor = e.searchOrigin
+		e.cursorInBounds()
+		e.scrollCursor()
+	case inputFilter:
+		e.clearSidebarFilter()
+	case inputConfirm:
+		e.pendingConfirm = nil
 	}
-	e.inputMode = ""
-	e.mainFlex.RemoveItem(e.inputField)
-	e.mainFlex.AddItem(e.statusBox, 1, 0, false)
-	if e.mode == "sidebar" {
-		e.app.SetFocus(e.sidebar)
-	} else {
-		e.app.SetFocus(e.editorBox)
-	}
+	e.hideInput()
 }
 
-func (e *Editor) restoreStatusBar() {
-	if e.inputMode != "" {
-		e.inputMode = ""
-		e.mainFlex.RemoveItem(e.inputField)
-		e.mainFlex.AddItem(e.statusBox, 1, 0, false)
+// resolvePath interprets a user-typed path relative to the sidebar directory.
+func (e *Editor) resolvePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[1:])
+		}
 	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(e.sidebarDir, p)
 }
+
+// displayPath shortens a path for display: relative to the start directory
+// when inside it, otherwise with the home directory abbreviated.
+func (e *Editor) displayPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
+	}
+	if rel, err := filepath.Rel(e.initialDir, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(abs, home+string(filepath.Separator)) {
+		return "~" + abs[len(home):]
+	}
+	return abs
+}
+
+// ---------------------------------------------------------------------------
+// Commands
 
 func (e *Editor) cmdSave() {
 	if e.filename == "" {
-		e.showInput("save", "save as: ")
+		e.showInput(inputSave, "save as: ")
 		return
 	}
-	e.saveFile(e.filename)
-	e.refreshGit()
-	e.refreshDir()
+	if e.saveFile(e.filename) {
+		e.afterSave()
+	}
 }
 
-func (e *Editor) cmdOpen()   { e.showInput("open", "open: ") }
-func (e *Editor) cmdNew()    { e.showInput("new", "new file: ") }
-func (e *Editor) cmdSearch() { e.showInput("search", "search: ") }
+func (e *Editor) afterSave() {
+	e.refreshDir()
+	e.refreshGit()
+}
+
+func (e *Editor) saveAs(val string) {
+	if strings.TrimSpace(val) == "" {
+		e.msg("not saved: no file name")
+		return
+	}
+	path := e.resolvePath(val)
+	abs, _ := filepath.Abs(path)
+	save := func() {
+		if e.saveFile(path) {
+			e.afterSave()
+		}
+	}
+	if _, err := os.Stat(path); err == nil && abs != e.activeFile().filepath {
+		e.confirm("overwrite "+filepath.Base(path)+"?", save)
+		return
+	}
+	save()
+}
+
+func (e *Editor) createNew(val string) {
+	name := strings.TrimSpace(val)
+	if name == "" {
+		e.msg("no file name given")
+		return
+	}
+	path := e.resolvePath(name)
+	if strings.HasSuffix(name, "/") {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			e.msg("error: " + err.Error())
+			return
+		}
+		e.refreshDir()
+		e.msg("created directory " + e.displayPath(path))
+		return
+	}
+	if fi, err := os.Stat(path); err == nil {
+		if fi.IsDir() {
+			e.msg("error: " + filepath.Base(path) + " is a directory")
+			return
+		}
+		if e.loadFile(path) {
+			e.setMode(modeEditor)
+			e.msg("file exists, opened " + filepath.Base(path))
+		}
+		return
+	}
+	abs, _ := filepath.Abs(path)
+	e.openTab(&FileTab{filename: path, filepath: abs, buffer: []string{""}})
+	e.setMode(modeEditor)
+	e.refreshGitTab()
+	e.msg("new file: " + e.displayPath(path) + " (unsaved)")
+}
+
+func (e *Editor) cmdOpen() { e.showInput(inputOpen, "open: ") }
+func (e *Editor) cmdNew()  { e.showInput(inputNew, "new file (end with / for a directory): ") }
+
+func (e *Editor) cmdQuit() {
+	e.saveCurrentTab()
+	n := 0
+	for _, t := range e.openFiles {
+		if t.modified {
+			n++
+		}
+	}
+	if n > 0 {
+		e.confirm(fmt.Sprintf("%d unsaved file(s), quit anyway?", n), e.app.Stop)
+		return
+	}
+	e.app.Stop()
+}
+
+func (e *Editor) cmdHelp() {
+	e.showHelp = !e.showHelp
+	if e.showHelp {
+		e.helpOffset = 0
+	}
+}
 
 func (e *Editor) cmdRevealInSidebar() {
-	if e.filename == "" {
+	p := e.activeFile().path()
+	if p == "" {
 		return
 	}
-	dir := filepath.Dir(e.filename)
-	if dir == "." {
-		abs, _ := os.Getwd()
-		dir = abs
-	}
-	e.sidebarDirIdx[e.sidebarDir] = e.sidebarIdx
-	e.sidebarDir = dir
-	e.sidebarIdx = 0
-	e.sidebarOff = 0
-	if !e.showSidebar {
-		e.showSidebar = true
-		e.rebuildSidebarVisibility()
-	}
-	e.mode = "sidebar"
-	e.app.SetFocus(e.sidebar)
-	e.refreshDir()
-	e.msg("revealed in sidebar")
-}
-
-func (e *Editor) cmdTextSearch() {
-	e.restoreStatusBar()
-	e.textSearchQuery = ""
-	e.textSearchResults = nil
-	e.textSearchIdx = 0
-	e.textSearchOff = 0
-	e.textSearchHOff = 0
-	e.textSearchFiles = nil
-	e.textSearchCache = nil
-	e.showTextSearch = true
-	e.mode = "editor"
-	e.app.SetFocus(e.editorBox)
-	e.msg("text search: type to search across files")
-}
-
-func (e *Editor) textSearchOpen() {
-	if len(e.textSearchResults) == 0 {
-		e.msg("text search: no matches")
+	abs, err := filepath.Abs(p)
+	if err != nil {
 		return
 	}
-	r := e.textSearchResults[e.textSearchIdx]
-	path := filepath.Join(e.initialDir, r.filePath)
-	if !e.loadFile(path) {
-		return
-	}
-	e.showTextSearch = false
-	e.mode = "editor"
-	e.app.SetFocus(e.editorBox)
-	for y := range e.buffer {
-		if y+1 == r.lineNum {
-			e.cursor.Y = y
-			e.cursor.X = r.matchCol
-			e.cursorInBounds()
-			e.scrollCursor()
+	e.sidebarFilter = ""
+	e.changeSidebarDir(filepath.Dir(abs))
+	for i, name := range e.sidebarFiles {
+		if name == filepath.Base(abs) {
+			e.sidebarIdx = i
 			break
 		}
 	}
+	if !e.showSidebar {
+		e.showSidebar = true
+		e.rebuildLayout()
+	}
+	e.setMode(modeSidebar)
+	e.ensureSidebarVisible()
+	e.msg("revealed in sidebar")
 }
 
-func (e *Editor) textSearchCancel() {
-	if e.textSearchTimer != nil {
-		e.textSearchTimer.Stop()
-		e.textSearchTimer = nil
-	}
-	e.showTextSearch = false
-	e.textSearchResults = nil
-	e.textSearchQuery = ""
-	e.msg("")
-}
-
-func (e *Editor) textSearchUp() {
-	if e.textSearchIdx > 0 {
-		e.textSearchIdx--
-	}
-	if e.textSearchIdx < e.textSearchOff {
-		e.textSearchOff = e.textSearchIdx
-	}
-}
-
-func (e *Editor) textSearchDown() {
-	if e.textSearchIdx < len(e.textSearchResults)-1 {
-		e.textSearchIdx++
-	}
-	rows := e.textSearchRowCount()
-	if e.textSearchIdx >= e.textSearchOff+rows {
-		e.textSearchOff = e.textSearchIdx - rows + 1
+func (e *Editor) toggleSidebar() {
+	switch {
+	case !e.showSidebar:
+		e.showSidebar = true
+		e.rebuildLayout()
+		e.setMode(modeSidebar)
+	case e.mode == modeSidebar:
+		e.showSidebar = false
+		e.rebuildLayout()
+		e.setMode(modeEditor)
+	default:
+		e.setMode(modeSidebar)
 	}
 }
 
-func (e *Editor) textSearchPgUp() {
-	rows := e.textSearchRowCount()
-	e.textSearchIdx -= rows
-	if e.textSearchIdx < 0 {
-		e.textSearchIdx = 0
-	}
-	e.textSearchOff = e.textSearchIdx
-}
-
-func (e *Editor) textSearchPgDn() {
-	rows := e.textSearchRowCount()
-	last := len(e.textSearchResults) - 1
-	e.textSearchIdx += rows
-	if e.textSearchIdx > last {
-		e.textSearchIdx = last
-	}
-	if e.textSearchIdx >= e.textSearchOff+rows {
-		e.textSearchOff = e.textSearchIdx - rows + 1
+func (e *Editor) toggleDotfiles() {
+	e.hideDotfiles = !e.hideDotfiles
+	e.refreshDir()
+	e.saveSettings()
+	if e.hideDotfiles {
+		e.msg("dotfiles hidden")
+	} else {
+		e.msg("dotfiles shown")
 	}
 }
 
-func (e *Editor) textSearchHome() {
-	e.textSearchIdx = 0
-	e.textSearchOff = 0
-}
-
-func (e *Editor) textSearchEnd() {
-	e.textSearchIdx = len(e.textSearchResults) - 1
-	rows := e.textSearchRowCount()
-	if e.textSearchIdx >= e.textSearchOff+rows {
-		e.textSearchOff = e.textSearchIdx - rows + 1
-	}
-}
-
-func (e *Editor) textSearchRowCount() int {
-	_, _, _, h := e.editorBox.GetRect()
-	boxH := h - 4
-	if boxH < 4 {
-		boxH = 4
-	}
-	n := (boxH - 3) / 5
-	if n < 1 {
-		n = 1
-	}
-	return n
-}
-
-func (e *Editor) textSearchLeft() {
-	if e.textSearchHOff > 0 {
-		e.textSearchHOff -= 8
-		if e.textSearchHOff < 0 {
-			e.textSearchHOff = 0
-		}
-	}
-}
-
-func (e *Editor) textSearchRight() {
-	if e.textSearchIdx >= 0 && e.textSearchIdx < len(e.textSearchResults) {
-		lineLen := len([]rune(e.textSearchResults[e.textSearchIdx].line))
-		_, _, w, _ := e.editorBox.GetRect()
-		boxW := w - 4
-		if boxW < 40 {
-			boxW = 40
-		}
-		innerW := boxW - 4
-		if lineLen > innerW && e.textSearchHOff < lineLen-innerW {
-			e.textSearchHOff += 8
-			if e.textSearchHOff > lineLen-innerW {
-				e.textSearchHOff = lineLen - innerW
-			}
-		}
-	}
-}
+// ---------------------------------------------------------------------------
+// Theme picker
 
 func (e *Editor) cmdThemePicker() {
-	e.restoreStatusBar()
+	e.cancelInput()
 	e.themePickerIdx = e.themeIdx
 	e.themePickerOff = 0
 	e.themePickerPrevIdx = e.themeIdx
 	e.showThemePicker = true
-	e.mode = "editor"
-	e.app.SetFocus(e.editorBox)
+	e.setMode(modeEditor)
 }
 
-func (e *Editor) themePickerUp() {
-	if e.themePickerIdx > 0 {
-		e.themePickerIdx--
-	}
-	if e.themePickerIdx < e.themePickerOff {
-		e.themePickerOff = e.themePickerIdx
-	}
-	e.applyThemePreview()
-}
-
-func (e *Editor) themePickerDown() {
-	if e.themePickerIdx < len(themes)-1 {
-		e.themePickerIdx++
-	}
-	rows := e.themePickerRowCount()
-	if e.themePickerIdx >= e.themePickerOff+rows {
-		e.themePickerOff = e.themePickerIdx - rows + 1
-	}
-	e.applyThemePreview()
+func (e *Editor) themePickerMove(delta int) {
+	listMove(&e.themePickerIdx, &e.themePickerOff, delta, len(themes), e.themePickerRowCount())
+	e.applyTheme(e.themePickerIdx)
 }
 
 func (e *Editor) themePickerRowCount() int {
-	_, _, _, h := e.editorBox.GetRect()
-	rows := h - 6
-	if rows < 3 {
-		rows = 3
-	}
-	return rows
+	_, h := e.screenSize()
+	return max(3, min(len(themes), h-6))
 }
 
-func (e *Editor) applyThemePreview() {
-	applyTheme(themes[e.themePickerIdx])
+func (e *Editor) applyTheme(idx int) {
+	applyTheme(themes[idx])
 	e.editorBox.SetBackgroundColor(colBase)
 	e.sidebar.SetBackgroundColor(colMantle)
 	e.statusBox.SetBackgroundColor(colSurface1)
 	e.inputField.SetFieldBackgroundColor(colSurface0)
+	e.inputField.SetLabelColor(colGreen)
+	e.inputField.SetFieldTextColor(colText)
+	e.inputField.SetBackgroundColor(colSurface1)
 }
 
 func (e *Editor) themePickerConfirm() {
@@ -443,72 +505,13 @@ func (e *Editor) themePickerConfirm() {
 }
 
 func (e *Editor) themePickerCancel() {
-	applyTheme(themes[e.themePickerPrevIdx])
-	e.editorBox.SetBackgroundColor(colBase)
-	e.sidebar.SetBackgroundColor(colMantle)
-	e.statusBox.SetBackgroundColor(colSurface1)
-	e.inputField.SetFieldBackgroundColor(colSurface0)
-	e.showThemePicker = false
 	e.themeIdx = e.themePickerPrevIdx
+	e.applyTheme(e.themeIdx)
+	e.showThemePicker = false
 }
 
-func (e *Editor) debounceTextSearch() {
-	if e.textSearchTimer != nil {
-		e.textSearchTimer.Stop()
-	}
-	e.textSearchTimer = time.AfterFunc(150*time.Millisecond, func() {
-		e.app.QueueUpdateDraw(func() {
-			if e.showTextSearch {
-				e.searchInFiles(e.textSearchQuery)
-			}
-		})
-	})
-	if e.textSearchQuery == "" {
-		e.textSearchResults = nil
-		e.textSearchIdx = 0
-		e.textSearchOff = 0
-	}
-}
-
-func (e *Editor) cmdHelp() {
-	e.showHelp = !e.showHelp
-	if e.showHelp {
-		e.helpOffset = 0
-	}
-}
-
-func (e *Editor) updateSearch(query string) {
-	e.searchQuery = query
-	e.searchMatches = e.findMatches(query)
-	if len(e.searchMatches) > 0 {
-		e.searchIdx = 0
-		e.cursor = e.searchMatches[0]
-		e.cursorInBounds()
-		e.scrollCursor()
-	} else {
-		e.searchIdx = 0
-	}
-}
-
-func (e *Editor) searchPrev() {
-	if len(e.searchMatches) == 0 {
-		return
-	}
-	e.searchIdx = (e.searchIdx - 1 + len(e.searchMatches)) % len(e.searchMatches)
-	e.cursor = e.searchMatches[e.searchIdx]
-	e.cursorInBounds()
-	e.scrollCursor()
-}
-
-func (e *Editor) searchNext() {
-	if len(e.searchMatches) == 0 {
-		return
-	}
-	e.searchIdx = (e.searchIdx + 1) % len(e.searchMatches)
-	e.cursor = e.searchMatches[e.searchIdx]
-	e.cursorInBounds()
-	e.scrollCursor()
-}
+// ---------------------------------------------------------------------------
+// Sidebar
 
 func (e *Editor) updateFileFilter(query string) {
 	e.sidebarFilter = query
@@ -529,25 +532,22 @@ func (e *Editor) updateFileFilter(query string) {
 	e.sidebarOff = 0
 }
 
-func (e *Editor) findMatches(query string) []Point {
-	if query == "" {
-		return nil
+// clearSidebarFilter removes the filter and keeps the selected entry selected.
+func (e *Editor) clearSidebarFilter() {
+	selected := ""
+	if e.sidebarIdx >= 0 && e.sidebarIdx < len(e.sidebarFiles) {
+		selected = e.sidebarFiles[e.sidebarIdx]
 	}
-	var matches []Point
-	lower := strings.ToLower(query)
-	for y, line := range e.buffer {
-		lowerLine := strings.ToLower(line)
-		start := 0
-		for {
-			idx := strings.Index(lowerLine[start:], lower)
-			if idx == -1 {
-				break
-			}
-			matches = append(matches, Point{X: start + idx, Y: y})
-			start += idx + 1
+	e.sidebarFilter = ""
+	e.sidebarFiles = e.sidebarAllFiles
+	e.sidebarIdx = 0
+	for i, name := range e.sidebarFiles {
+		if name == selected {
+			e.sidebarIdx = i
+			break
 		}
 	}
-	return matches
+	e.ensureSidebarVisible()
 }
 
 func (e *Editor) refreshDir() {
@@ -556,7 +556,6 @@ func (e *Editor) refreshDir() {
 		e.msg("error: " + err.Error())
 		return
 	}
-	e.sidebarAllFiles = nil
 	var dirs, files []string
 	for _, entry := range entries {
 		name := entry.Name()
@@ -571,8 +570,7 @@ func (e *Editor) refreshDir() {
 	}
 	sort.Strings(dirs)
 	sort.Strings(files)
-	e.sidebarAllFiles = append(e.sidebarAllFiles, "../")
-	e.sidebarAllFiles = append(e.sidebarAllFiles, dirs...)
+	e.sidebarAllFiles = append([]string{"../"}, dirs...)
 	e.sidebarAllFiles = append(e.sidebarAllFiles, files...)
 	if e.sidebarFilter != "" {
 		e.updateFileFilter(e.sidebarFilter)
@@ -584,12 +582,88 @@ func (e *Editor) refreshDir() {
 	}
 }
 
-func (e *Editor) sidebarPath() string {
-	if e.sidebarIdx < 0 || e.sidebarIdx >= len(e.sidebarFiles) {
-		return ""
+// changeSidebarDir shows dir in the sidebar, restoring the selection last
+// used there. Going up selects the directory we came from.
+func (e *Editor) changeSidebarDir(dir string) {
+	prev := e.sidebarDir
+	e.sidebarDirIdx[prev] = e.sidebarIdx
+	e.sidebarDir = dir
+	e.sidebarOff = 0
+	saved, ok := e.sidebarDirIdx[dir]
+	e.sidebarIdx = saved
+	e.refreshDir()
+	if !ok {
+		e.sidebarIdx = 0
+		if filepath.Dir(prev) == dir {
+			for i, name := range e.sidebarFiles {
+				if name == filepath.Base(prev)+"/" {
+					e.sidebarIdx = i
+					break
+				}
+			}
+		} else if len(e.sidebarFiles) > 1 {
+			e.sidebarIdx = 1 // skip "../"
+		}
 	}
-	return filepath.Join(e.sidebarDir, e.sidebarFiles[e.sidebarIdx])
+	e.ensureSidebarVisible()
 }
+
+func (e *Editor) ensureSidebarVisible() {
+	rows := max(1, e.getSidebarHeight())
+	if e.sidebarIdx < e.sidebarOff {
+		e.sidebarOff = e.sidebarIdx
+	}
+	if e.sidebarIdx >= e.sidebarOff+rows {
+		e.sidebarOff = e.sidebarIdx - rows + 1
+	}
+}
+
+func (e *Editor) onSidebarSelectItem(idx int) {
+	if idx < 0 || idx >= len(e.sidebarFiles) {
+		return
+	}
+	p := filepath.Join(e.sidebarDir, e.sidebarFiles[idx])
+	if info, err := os.Stat(p); err == nil && info.IsDir() {
+		e.changeSidebarDir(p)
+		return
+	}
+	if e.loadFile(p) {
+		e.setMode(modeEditor)
+	}
+}
+
+func (e *Editor) deleteSidebarFile() {
+	if e.sidebarIdx < 0 || e.sidebarIdx >= len(e.sidebarFiles) {
+		return
+	}
+	name := e.sidebarFiles[e.sidebarIdx]
+	if name == "../" {
+		e.msg("cannot delete the parent directory entry")
+		return
+	}
+	p := filepath.Join(e.sidebarDir, name)
+	prompt := "delete " + name + "?"
+	if strings.HasSuffix(name, "/") {
+		prompt = "delete directory " + name + " and everything in it?"
+	}
+	e.confirm(prompt, func() {
+		if err := os.RemoveAll(p); err != nil {
+			e.msg("error: " + err.Error())
+		} else {
+			e.msg("deleted " + name)
+		}
+		e.refreshDir()
+		e.refreshGit()
+	})
+}
+
+func (e *Editor) getSidebarHeight() int {
+	_, _, _, height := e.sidebar.GetRect()
+	return height - 1
+}
+
+// ---------------------------------------------------------------------------
+// Cursor and scrolling
 
 func (e *Editor) lineLen(y int) int {
 	if y < 0 || y >= len(e.buffer) {
@@ -613,109 +687,187 @@ func (e *Editor) cursorInBounds() {
 	e.cursor.X = clamp(e.cursor.X, 0, e.lineLen(e.cursor.Y))
 }
 
-func (e *Editor) centerOnCursor() {
-	_, _, _, height := e.editorBox.GetRect()
-	ch := height - 1
-	e.offset.Y = e.cursor.Y - ch/2
-	if e.offset.Y < 0 {
-		e.offset.Y = 0
-	}
-	_, _, width, _ := e.editorBox.GetRect()
-	ew := width
+func (e *Editor) maxLineNumW() int {
+	return max(2, len(strconv.Itoa(len(e.buffer))))
+}
+
+// gutterWidth is the width of the git marker + line number column.
+func (e *Editor) gutterWidth() int {
+	return e.maxLineNumW() + 3
+}
+
+// textOrigin returns the screen position of the first text column and the
+// first content row of the editor.
+func (e *Editor) textOrigin() (int, int) {
+	x, y, _, _ := e.editorBox.GetRect()
 	if e.showSidebar {
-		ew--
+		x++ // one column gap after the sidebar
 	}
-	lnW := e.maxLineNumW() + 3
-	ew -= lnW
-	if ew < 1 {
-		ew = 1
+	return x + e.gutterWidth(), y + 1 // below the tab bar
+}
+
+// textArea returns the size of the visible text area.
+func (e *Editor) textArea() (int, int) {
+	x, y, width, height := e.editorBox.GetRect()
+	tx, ty := e.textOrigin()
+	return max(1, width-(tx-x)), max(1, height-(ty-y))
+}
+
+func (e *Editor) scrollCursor() {
+	tw, th := e.textArea()
+	if e.cursor.Y < e.offset.Y {
+		e.offset.Y = e.cursor.Y
+	}
+	if e.cursor.Y >= e.offset.Y+th {
+		e.offset.Y = e.cursor.Y - th + 1
 	}
 	line := []rune(e.buffer[e.cursor.Y])
 	cursorDisp := bufToDisp(line, e.cursor.X)
-	wantDisp := cursorDisp - ew/2
-	if wantDisp < 0 {
-		wantDisp = 0
+	offsetDisp := bufToDisp(line, e.offset.X)
+	if cursorDisp < offsetDisp {
+		e.offset.X = e.cursor.X
+	} else if cursorDisp >= offsetDisp+tw {
+		e.offset.X = dispToBuf(line, cursorDisp-tw+1)
 	}
-	e.offset.X = dispToBuf(line, wantDisp)
 }
 
-func (e *Editor) maxLineNumW() int {
-	n := len(e.buffer)
-	w := 1
-	for n >= 10 {
-		n /= 10
-		w++
-	}
-	if w < 2 {
-		w = 2
-	}
-	return w
+func (e *Editor) centerOnCursor() {
+	e.cursorInBounds()
+	tw, th := e.textArea()
+	e.offset.Y = max(0, e.cursor.Y-th/2)
+	line := []rune(e.buffer[e.cursor.Y])
+	e.offset.X = dispToBuf(line, max(0, bufToDisp(line, e.cursor.X)-tw/2))
 }
 
-func (e *Editor) getEditHeight() int {
-	_, _, _, h := e.editorBox.GetRect()
-	return h - 1
+// screenToBuffer converts a screen position inside the editor to a buffer
+// position, clamped to the buffer.
+func (e *Editor) screenToBuffer(sx, sy int) Point {
+	tx, ty := e.textOrigin()
+	y := clamp(e.offset.Y+sy-ty, 0, len(e.buffer)-1)
+	line := []rune(e.buffer[y])
+	col := max(0, sx-tx+bufToDisp(line, e.offset.X))
+	return Point{X: dispToBuf(line, col), Y: y}
 }
 
-func (e *Editor) getSidebarHeight() int {
-	_, _, _, height := e.sidebar.GetRect()
-	return height - 1
+// ---------------------------------------------------------------------------
+// Mouse
+
+func inRect(p tview.Primitive, x, y int) bool {
+	rx, ry, rw, rh := p.GetRect()
+	return x >= rx && x < rx+rw && y >= ry && y < ry+rh
 }
 
-func (e *Editor) rebuildSidebarVisibility() {
-	inputWasActive := e.inputMode != ""
-	e.pages.RemovePage("main")
-	e.buildLayout()
-	if inputWasActive {
-		e.mainFlex.RemoveItem(e.statusBox)
-		e.mainFlex.AddItem(e.inputField, 1, 0, true)
-		e.app.SetFocus(e.inputField)
+func (e *Editor) handleMouse(event *tcell.EventMouse, action tview.MouseAction) (*tcell.EventMouse, tview.MouseAction) {
+	// tview derives several actions from one terminal event and passes the
+	// event returned by the previous capture call (nil once consumed), so
+	// remember the position.
+	if event != nil {
+		e.mouseX, e.mouseY = event.Position()
 	}
-	e.pages.SendToFront("main")
-}
-
-func (e *Editor) deleteSidebarFile() {
-	p := e.sidebarPath()
-	if p == "" {
-		return
+	x, y := e.mouseX, e.mouseY
+	if action == tview.MouseLeftUp {
+		e.mouseDrag = false
 	}
-	e.pendingDelPath = p
-	e.showInput("confirm", "delete "+filepath.Base(p)+"? (y/n) ")
-}
 
-func (e *Editor) onSidebarSelectItem(idx int) {
-	if idx < 0 || idx >= len(e.sidebarFiles) {
-		return
+	dir := 0
+	switch action {
+	case tview.MouseScrollUp:
+		dir = -1
+	case tview.MouseScrollDown:
+		dir = 1
 	}
-	name := e.sidebarFiles[idx]
-	p := filepath.Join(e.sidebarDir, name)
-	info, err := os.Stat(p)
-	if err == nil && info.IsDir() {
-		abs, _ := filepath.Abs(e.sidebarDir)
-		e.sidebarDirIdx[abs] = e.sidebarIdx
-		e.sidebarDir = p
-		abs, _ = filepath.Abs(p)
-		if saved, ok := e.sidebarDirIdx[abs]; ok {
-			e.sidebarIdx = saved
-		} else {
-			e.sidebarIdx = 0
+
+	switch {
+	case e.showFuzzy:
+		e.fuzzyMove(dir)
+	case e.showTextSearch:
+		e.textSearchMove(dir)
+	case e.showThemePicker:
+		if dir != 0 {
+			e.themePickerMove(dir)
 		}
-		e.refreshDir()
-		if e.sidebarIdx == 0 && len(e.sidebarFiles) > 1 && strings.HasSuffix(e.sidebarFiles[1], "/") {
-			e.sidebarIdx = 1
+	case e.showDiff:
+		if dir < 0 {
+			e.diffUp()
+		} else if dir > 0 {
+			e.diffDown()
 		}
-		e.app.SetFocus(e.sidebar)
+	case e.showHelp:
+		e.helpOffset = max(0, e.helpOffset+3*dir)
+	case e.inputMode != inputNone:
+		if event != nil && inRect(e.inputField, x, y) {
+			return event, action
+		}
+	case e.showSidebar && inRect(e.sidebar, x, y) && !e.mouseDrag:
+		e.handleSidebarMouse(action, y, dir)
+	case inRect(e.editorBox, x, y) || e.mouseDrag:
+		e.handleEditorMouse(action, x, y, dir)
+	}
+	return nil, 0
+}
+
+func (e *Editor) handleSidebarMouse(action tview.MouseAction, y, dir int) {
+	_, sy, _, _ := e.sidebar.GetRect()
+	if dir != 0 {
+		maxOff := max(0, len(e.sidebarFiles)-e.getSidebarHeight())
+		e.sidebarOff = clamp(e.sidebarOff+3*dir, 0, maxOff)
 		return
 	}
-	if e.loadFile(p) {
-		e.mode = "editor"
-		e.app.SetFocus(e.editorBox)
+	// Click actions are not generated once the capture consumes an event,
+	// so detect double clicks here.
+	if action != tview.MouseLeftDown {
+		return
+	}
+	e.setMode(modeSidebar)
+	idx := e.sidebarOff + y - sy - 1
+	if y == sy || idx >= len(e.sidebarFiles) {
+		return
+	}
+	double := idx == e.sidebarIdx && time.Since(e.lastSidebarClick) < tview.DoubleClickInterval
+	e.sidebarIdx = idx
+	e.lastSidebarClick = time.Now()
+	if double {
+		e.lastSidebarClick = time.Time{}
+		e.onSidebarSelectItem(idx)
 	}
 }
 
-func (e *Editor) sidebarEnterDir() {
-	e.onSidebarSelectItem(e.sidebarIdx)
+func (e *Editor) handleEditorMouse(action tview.MouseAction, x, y, dir int) {
+	if dir != 0 {
+		e.offset.Y = clamp(e.offset.Y+3*dir, 0, max(0, len(e.buffer)-1))
+		return
+	}
+	_, ey, _, _ := e.editorBox.GetRect()
+	switch action {
+	case tview.MouseLeftDown:
+		e.setMode(modeEditor)
+		if y == ey {
+			for _, h := range e.tabHits {
+				if x >= h.x0 && x < h.x1 {
+					e.switchToTab(h.idx)
+					break
+				}
+			}
+			return
+		}
+		e.breakUndoGroup()
+		e.haveWantX = false
+		e.cursor = e.screenToBuffer(x, y)
+		e.selection = Selection{Start: e.cursor, End: e.cursor}
+		e.mouseDrag = true
+	case tview.MouseMove:
+		if !e.mouseDrag {
+			return
+		}
+		e.cursor = e.screenToBuffer(x, y)
+		e.selection.End = e.cursor
+		e.selection.Active = e.selection.End != e.selection.Start
+		e.scrollCursor()
+	}
 }
+
+// ---------------------------------------------------------------------------
+// Settings
 
 func settingsPath() (string, error) {
 	cfgDir, err := os.UserConfigDir()
@@ -727,8 +879,8 @@ func settingsPath() (string, error) {
 
 type settings struct {
 	Theme        string `json:"theme"`
-	HideDotfiles  bool  `json:"hide_dotfiles"`
-	SidebarWidth  int   `json:"sidebar_width"`
+	HideDotfiles bool   `json:"hide_dotfiles"`
+	SidebarWidth int    `json:"sidebar_width"`
 }
 
 func (e *Editor) saveSettings() {
@@ -736,7 +888,6 @@ func (e *Editor) saveSettings() {
 	if err != nil {
 		return
 	}
-	os.MkdirAll(filepath.Dir(path), 0755)
 	s := settings{
 		Theme:        themes[e.themeIdx].Name,
 		HideDotfiles: e.hideDotfiles,
@@ -746,7 +897,10 @@ func (e *Editor) saveSettings() {
 	if err != nil {
 		return
 	}
-	os.WriteFile(path, data, 0644)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	os.WriteFile(path, data, 0o644)
 }
 
 func (e *Editor) loadSettings() {
@@ -764,7 +918,7 @@ func (e *Editor) loadSettings() {
 	}
 	e.hideDotfiles = s.HideDotfiles
 	if s.SidebarWidth >= 15 {
-		e.sidebarWidth = s.SidebarWidth
+		e.sidebarWidth = min(s.SidebarWidth, 60)
 	}
 	for i, t := range themes {
 		if t.Name == s.Theme {
@@ -775,217 +929,38 @@ func (e *Editor) loadSettings() {
 }
 
 func (e *Editor) resizeSidebar(delta int) {
-	e.sidebarWidth += delta * 3
-	if e.sidebarWidth < 15 {
-		e.sidebarWidth = 15
+	if !e.showSidebar {
+		return
 	}
-	if e.sidebarWidth > 60 {
-		e.sidebarWidth = 60
-	}
-	e.buildLayout()
-	if e.mode == "sidebar" {
-		e.app.SetFocus(e.sidebar)
-	}
+	e.sidebarWidth = clamp(e.sidebarWidth+delta*3, 15, 60)
+	e.rebuildLayout()
 	e.saveSettings()
 }
+
+// ---------------------------------------------------------------------------
+// Setup
 
 func (e *Editor) Init() {
 	e.app = tview.NewApplication()
 	e.app.EnableMouse(true)
-	e.app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if e.showFuzzy {
-			switch event.Key() {
-			case tcell.KeyRune:
-				e.fuzzyQuery += string(event.Rune())
-				e.updateFuzzy(e.fuzzyQuery)
-				return nil
-			case tcell.KeyBackspace, tcell.KeyBackspace2:
-				if len(e.fuzzyQuery) > 0 {
-					e.fuzzyQuery = e.fuzzyQuery[:len(e.fuzzyQuery)-1]
-				}
-				e.updateFuzzy(e.fuzzyQuery)
-				return nil
-			case tcell.KeyEnter:
-				e.fuzzyOpen()
-				return nil
-			case tcell.KeyEscape:
-				e.fuzzyCancel()
-				return nil
-			case tcell.KeyUp:
-				e.fuzzyUp()
-				return nil
-			case tcell.KeyDown:
-				e.fuzzyDown()
-				return nil
-			case tcell.KeyPgUp:
-				e.fuzzyPgUp()
-				return nil
-			case tcell.KeyPgDn:
-				e.fuzzyPgDn()
-				return nil
-			case tcell.KeyHome:
-				e.fuzzyHome()
-				return nil
-			case tcell.KeyEnd:
-				e.fuzzyEnd()
-				return nil
-			}
-			return nil
-		}
-		if e.showTextSearch {
-			switch event.Key() {
-			case tcell.KeyRune:
-				e.textSearchQuery += string(event.Rune())
-				e.debounceTextSearch()
-				return nil
-			case tcell.KeyBackspace, tcell.KeyBackspace2:
-				if len(e.textSearchQuery) > 0 {
-					e.textSearchQuery = e.textSearchQuery[:len(e.textSearchQuery)-1]
-				}
-				e.debounceTextSearch()
-				return nil
-			case tcell.KeyEnter:
-				e.textSearchOpen()
-				return nil
-			case tcell.KeyEscape:
-				e.textSearchCancel()
-				return nil
-			case tcell.KeyUp:
-				e.textSearchUp()
-				return nil
-			case tcell.KeyDown:
-				e.textSearchDown()
-				return nil
-			case tcell.KeyPgUp:
-				e.textSearchPgUp()
-				return nil
-			case tcell.KeyPgDn:
-				e.textSearchPgDn()
-				return nil
-			case tcell.KeyHome:
-				e.textSearchHome()
-				return nil
-			case tcell.KeyEnd:
-				e.textSearchEnd()
-				return nil
-			case tcell.KeyLeft:
-				e.textSearchLeft()
-				return nil
-			case tcell.KeyRight:
-				e.textSearchRight()
-				return nil
-			}
-			return nil
-		}
-		if e.showThemePicker {
-			switch event.Key() {
-			case tcell.KeyUp:
-				e.themePickerUp()
-				return nil
-			case tcell.KeyDown:
-				e.themePickerDown()
-				return nil
-			case tcell.KeyEnter:
-				e.themePickerConfirm()
-				return nil
-			case tcell.KeyEscape:
-				e.themePickerCancel()
-				return nil
-			}
-			return nil
-		}
-		if e.showDiff {
-			switch event.Key() {
-			case tcell.KeyEscape:
-				e.showDiff = false
-				e.msg("")
-				return nil
-			case tcell.KeyUp:
-				e.diffUp()
-				return nil
-			case tcell.KeyDown:
-				e.diffDown()
-				return nil
-			case tcell.KeyPgUp:
-				e.diffPgUp()
-				return nil
-			case tcell.KeyPgDn:
-				e.diffPgDn()
-				return nil
-			case tcell.KeyHome:
-				e.diffHome()
-				return nil
-			case tcell.KeyEnd:
-				e.diffEnd()
-				return nil
-			case tcell.KeyEnter:
-				e.diffRevertHunk()
-				return nil
-			}
-			return nil
-		}
-		if e.showHelp {
-			switch event.Key() {
-			case tcell.KeyEscape, tcell.KeyF1:
-				e.showHelp = false
-				return nil
-			case tcell.KeyUp:
-				if e.helpOffset > 0 {
-					e.helpOffset--
-				}
-				return nil
-			case tcell.KeyDown:
-				e.helpOffset++
-				return nil
-			case tcell.KeyPgUp:
-				e.helpOffset -= 10
-				return nil
-			case tcell.KeyPgDn:
-				e.helpOffset += 10
-				return nil
-			case tcell.KeyHome:
-				e.helpOffset = 0
-				return nil
-			case tcell.KeyEnd:
-				e.helpOffset = len(e.helpLines)
-				return nil
-			}
-			return nil
-		}
-		if event.Key() == tcell.KeyCtrlC {
-			if e.mode == "editor" {
-				e.copySel()
-			}
-			return nil
-		}
-		if event.Key() == tcell.KeyF1 {
-			e.cmdHelp()
-			return nil
-		}
-		if event.Key() == tcell.KeyCtrlK || (event.Key() == tcell.KeyCtrlF && event.Modifiers()&tcell.ModShift != 0) {
-			if !e.showTextSearch {
-				e.cmdTextSearch()
-			}
-			return nil
-		}
-		return event
-	})
+	e.app.EnablePaste(true)
+	e.app.SetInputCapture(e.handleGlobalKey)
+	e.app.SetMouseCapture(e.handleMouse)
 
 	e.buffer = []string{""}
-	e.cursor = Point{}
-	e.offset = Point{}
-	e.mode = "editor"
+	e.mode = modeEditor
 	e.showSidebar = true
 	e.sidebarWidth = 28
-	e.sidebarDir = "."
-	e.initialDir, _ = os.Getwd()
 	e.hideDotfiles = true
-	e.running = true
-	e.themeIdx = 0
 	e.sidebarDirIdx = map[string]int{}
+	if wd, err := os.Getwd(); err == nil {
+		e.initialDir = wd
+	} else {
+		e.initialDir, _ = filepath.Abs(".")
+	}
+	e.sidebarDir = e.initialDir
 	e.loadSettings()
-	e.activeTab = 0
-	e.openFiles = []*FileTab{{buffer: []string{""}}}
+	e.openFiles = []*FileTab{newTab()}
 	applyTheme(themes[e.themeIdx])
 
 	e.makeWidgets()
@@ -996,147 +971,153 @@ func (e *Editor) Init() {
 }
 
 func (e *Editor) makeWidgets() {
-	e.editorBox = tview.NewBox()
-	e.editorBox.SetBackgroundColor(colBase)
+	e.editorBox = &editorView{Box: tview.NewBox(), e: e}
 	e.editorBox.SetDrawFunc(e.drawEditor)
 	e.editorBox.SetInputCapture(e.handleEditorKey)
 
 	e.sidebar = tview.NewBox()
-	e.sidebar.SetBackgroundColor(colMantle)
 	e.sidebar.SetDrawFunc(e.drawSidebar)
 	e.sidebar.SetInputCapture(e.handleSidebarKey)
 
 	e.statusBox = tview.NewBox()
-	e.statusBox.SetBackgroundColor(colSurface1)
+	e.statusBox.SetDrawFunc(func(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		e.drawStatusBar(screen, x, y, width)
+		return x, y, width, height
+	})
 
 	e.inputField = tview.NewInputField()
-	e.inputField.SetLabelColor(colGreen)
-	e.inputField.SetFieldBackgroundColor(colSurface0)
-	e.inputField.SetFieldTextColor(colText)
-	e.inputField.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if e.inputMode == "filesearch" {
-			switch event.Key() {
-			case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn, tcell.KeyHome, tcell.KeyEnd:
-				e.handleSidebarKey(event)
-				return nil
-			case tcell.KeyEnter:
-				e.onSidebarSelectItem(e.sidebarIdx)
-				e.sidebarFilter = ""
-				e.sidebarFiles = e.sidebarAllFiles
-				e.mainFlex.RemoveItem(e.inputField)
-				e.mainFlex.AddItem(e.statusBox, 1, 0, false)
-				e.inputMode = ""
-				if e.mode == "editor" {
-					e.app.SetFocus(e.editorBox)
-				} else {
-					e.app.SetFocus(e.sidebar)
-				}
-				return nil
-			case tcell.KeyEscape:
-				e.cancelInput()
-				return nil
-			}
-		}
-		return event
-	})
+	e.inputField.SetInputCapture(e.handleInputKey)
 	e.inputField.SetDoneFunc(func(key tcell.Key) {
-		switch e.inputMode {
-		case "search":
+		if e.inputMode == inputSearch {
 			switch key {
 			case tcell.KeyTab:
 				e.searchNext()
 			case tcell.KeyBacktab:
 				e.searchPrev()
 			case tcell.KeyEnter:
-				e.searchQuery = ""
-				e.searchMatches = nil
-				e.searchIdx = 0
-				e.mainFlex.RemoveItem(e.inputField)
-				e.mainFlex.AddItem(e.statusBox, 1, 0, false)
-				e.inputMode = ""
-				e.app.SetFocus(e.editorBox)
+				e.clearSearch()
+				e.hideInput()
 			case tcell.KeyEscape:
 				e.cancelInput()
 			}
-		default:
-			if key == tcell.KeyEnter {
-				e.submitInput()
-			} else if key == tcell.KeyEscape {
-				e.cancelInput()
-			}
+			return
+		}
+		switch key {
+		case tcell.KeyEnter:
+			e.submitInput()
+		case tcell.KeyEscape:
+			e.cancelInput()
 		}
 	})
 	e.inputField.SetChangedFunc(func(text string) {
 		switch e.inputMode {
-		case "search":
+		case inputSearch:
 			e.updateSearch(text)
-		case "filesearch":
+		case inputFilter:
 			e.updateFileFilter(text)
 		}
 	})
 
-	e.helpLines = []string{
-		"  KEYBOARD SHORTCUTS",
-		"  ─────────────────────────",
-		"",
-		"  GLOBAL",
-		"    F1                     Show this help",
-		"    Ctrl+P                 Fuzzy file finder",
-		"    Ctrl+K / Ctrl+Shift+F  Text search across files",
-		"    Ctrl+S                 Save file",
-		"    Ctrl+N                 New file",
-		"    Ctrl+B                 Toggle sidebar",
-		"    Ctrl+R                 Toggle dotfiles",
-		"    Ctrl+Q                 Quit",
-		"    Alt+T                  Theme picker",
-		"    Alt+D                  Diff view (revert hunks)",
-		"    Alt+Left / Right       Switch tabs",
-		"    Shift+Alt+Left/Right   Resize sidebar",
-		"",
-		"  EDITOR MODE",
-		"    Ctrl+F                 Search",
-		"    Ctrl+Z / Ctrl+Y        Undo / Redo",
-		"    Ctrl+O                 Open file",
-		"    Ctrl+C / V / X         Copy / Paste / Cut",
-		"    Ctrl+A                 Select all",
-		"    Ctrl+D                 Duplicate line",
-		"    Ctrl+/                 Toggle comment",
-		"    Ctrl+W                 Close tab",
-		"    Ctrl+T                 Reveal file in sidebar",
-		"    Up / Down / Left/Right Move cursor",
-		"    Shift+Arrow            Extend selection",
-		"    Ctrl+Left / Right      Word jump",
-		"    Home / End             Line start / end",
-		"    Ctrl+Home              Jump to start of file",
-		"    Ctrl+End               Jump to end of file",
-		"    Ctrl+G                 Go to line",
-		"    PgUp / PgDn            Scroll page",
-		"    Enter                  Newline",
-		"    Backspace              Delete backward",
-		"    Delete / Shift+Del     Delete forward / line",
-		"    Tab / Shift+Tab        Indent / Unindent",
-		"    Escape                 Clear selection",
-		"",
-		"  SIDEBAR MODE",
-		"    Up / Down              Navigate files",
-		"    Enter                  Open file / directory",
-		"    Left / Right           Parent / enter dir",
-		"    Ctrl+F                 Filter files",
-		"    Delete                 Delete file",
-		"    Escape                 Clear filter / focus editor",
-		"    Tab                    Focus editor",
-		"    Home / End / PgUp/Dn   Navigate list",
-		"",
-		"  SEARCH / FILTER MODE",
-		"    Tab / Shift+Tab        Next / Previous match",
-		"    Enter                  Confirm",
-		"    Escape                 Cancel",
-		"",
-		"  ─────────────────────────",
-		"  Up/Down scroll  ·  Escape close",
-	}
-
+	e.applyTheme(e.themeIdx)
+	e.helpLines = helpText
 	e.pages = tview.NewPages()
+}
+
+// handleInputKey handles keys in the input line that need more than text
+// editing: list navigation while filtering and single-key y/n answers.
+func (e *Editor) handleInputKey(event *tcell.EventKey) *tcell.EventKey {
+	switch e.inputMode {
+	case inputFilter:
+		switch event.Key() {
+		case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn, tcell.KeyHome, tcell.KeyEnd:
+			e.handleSidebarKey(event)
+			return nil
+		case tcell.KeyEnter:
+			e.clearSidebarFilter()
+			e.hideInput()
+			e.onSidebarSelectItem(e.sidebarIdx)
+			return nil
+		case tcell.KeyEscape:
+			e.cancelInput()
+			return nil
+		}
+	case inputConfirm:
+		if event.Key() == tcell.KeyRune {
+			switch event.Rune() {
+			case 'y', 'Y':
+				e.inputField.SetText("y")
+				e.submitInput()
+			case 'n', 'N':
+				e.cancelInput()
+			}
+			return nil
+		}
+	}
+	return event
+}
+
+var helpText = []string{
+	"  KEYBOARD SHORTCUTS",
+	"  ─────────────────────────",
+	"",
+	"  GLOBAL",
+	"    F1                     Show this help",
+	"    Ctrl+P                 Fuzzy file finder",
+	"    Ctrl+K / Ctrl+Shift+F  Text search across files",
+	"    Ctrl+S                 Save file",
+	"    Ctrl+N                 New file (end with / for dir)",
+	"    Ctrl+B                 Focus sidebar (again: hide)",
+	"    Ctrl+R                 Toggle dotfiles",
+	"    Ctrl+Q                 Quit",
+	"    Alt+T                  Theme picker",
+	"    Alt+D                  Diff view (revert hunks)",
+	"    Alt+Left / Right       Switch tabs",
+	"    Shift+Alt+Left/Right   Resize sidebar",
+	"",
+	"  EDITOR MODE",
+	"    Ctrl+F                 Search",
+	"    Ctrl+Z / Ctrl+Y        Undo / Redo",
+	"    Ctrl+O                 Open file",
+	"    Ctrl+C / V / X         Copy / Paste / Cut",
+	"    Ctrl+A                 Select all",
+	"    Ctrl+D                 Duplicate line",
+	"    Ctrl+/                 Toggle comment",
+	"    Ctrl+W                 Close tab",
+	"    Ctrl+T                 Reveal file in sidebar",
+	"    Ctrl+G                 Go to line",
+	"    Arrows                 Move cursor",
+	"    Shift+Arrows/Home/End  Extend selection",
+	"    Ctrl+Left / Right      Word jump",
+	"    Home / End             Line start / end",
+	"    Ctrl+Home / Ctrl+End   Start / end of file",
+	"    PgUp / PgDn            Scroll page",
+	"    Delete / Shift+Del     Delete forward / line",
+	"    Tab / Shift+Tab        Indent / Unindent",
+	"    Escape                 Clear selection",
+	"    Mouse                  Click, drag, wheel",
+	"",
+	"  SIDEBAR MODE",
+	"    Up / Down              Navigate files",
+	"    Enter / Right          Open file / directory",
+	"    Left                   Parent directory",
+	"    Ctrl+F                 Filter files",
+	"    Delete                 Delete file",
+	"    Escape                 Clear filter / focus editor",
+	"    Tab                    Focus editor",
+	"    Home / End / PgUp/Dn   Navigate list",
+	"",
+	"  SEARCH (Ctrl+F)",
+	"    Tab / Shift+Tab        Next / previous match",
+	"    Enter                  Keep cursor at match",
+	"    Escape                 Cancel, return to start",
+	"",
+	"  FILTER (sidebar Ctrl+F)",
+	"    Up / Down              Navigate matches",
+	"    Enter                  Open selected entry",
+	"    Escape                 Clear filter",
+	"",
+	"  ─────────────────────────",
+	"  Up/Down scroll  ·  Escape close",
 }
 
 func (e *Editor) buildLayout() {
@@ -1148,29 +1129,44 @@ func (e *Editor) buildLayout() {
 
 	e.mainFlex = tview.NewFlex().SetDirection(tview.FlexRow)
 	e.mainFlex.AddItem(content, 0, 1, true)
-	e.mainFlex.AddItem(e.statusBox, 1, 0, false)
+	if e.inputMode != inputNone {
+		e.mainFlex.AddItem(e.inputField, 1, 0, true)
+	} else {
+		e.mainFlex.AddItem(e.statusBox, 1, 0, false)
+	}
 
 	e.pages.AddPage("main", e.mainFlex, true, true)
 }
 
+// rebuildLayout recreates the layout (e.g. after the sidebar is shown, hidden
+// or resized) and restores focus.
+func (e *Editor) rebuildLayout() {
+	e.pages.RemovePage("main")
+	e.buildLayout()
+	if e.inputMode != inputNone {
+		e.app.SetFocus(e.inputField)
+	} else {
+		e.setMode(e.mode)
+	}
+}
+
 func (e *Editor) Run() error {
-	e.statusBox.SetDrawFunc(func(screen tcell.Screen, x, y, width, height int) (int, int, int, int) {
-		e.drawStatusBar(screen)
-		return x, y, width, height
-	})
+	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			if !e.running {
+		for {
+			select {
+			case <-done:
 				return
+			case <-ticker.C:
+				e.app.QueueUpdate(e.refreshGit)
 			}
-			e.app.QueueUpdateDraw(func() {
-				e.refreshGit()
-			})
 		}
 	}()
-	return e.app.Run()
+	err := e.app.Run()
+	close(done)
+	return err
 }
 
 func main() {
@@ -1180,13 +1176,18 @@ func main() {
 	e := &Editor{}
 	e.Init()
 	if len(os.Args) > 1 {
-		e.loadFile(os.Args[1])
+		arg := os.Args[1]
+		if fi, err := os.Stat(arg); err == nil && fi.IsDir() {
+			abs, _ := filepath.Abs(arg)
+			e.changeSidebarDir(abs)
+		} else {
+			e.loadFile(arg)
+		}
 	}
-	if e.openFiles[0].filename == "" {
-		e.mode = "sidebar"
-		e.app.SetFocus(e.sidebar)
+	if e.filename == "" {
+		e.setMode(modeSidebar)
 	} else {
-		e.app.SetFocus(e.editorBox)
+		e.setMode(modeEditor)
 	}
 	if err := e.Run(); err != nil {
 		log.Fatal(err)
